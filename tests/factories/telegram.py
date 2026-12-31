@@ -16,15 +16,10 @@ class User(TypedDict):
     username: NotRequired[str]
 
 
-class ChatInfo(TypedDict):
-    id: int
-    type: str
-    title: NotRequired[str]
-
-
+# Вложенные объекты описаны как dict: TypedDict фабрика пересобрала бы, добавив случайные необязательные поля.
 Message = TypedDict(
     "Message",
-    {"message_id": int, "chat": ChatInfo, "from": User, "text": str},
+    {"message_id": int, "chat": dict[str, Any], "from": dict[str, Any], "text": str},
 )
 
 
