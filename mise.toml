@@ -12,6 +12,14 @@ run = "uv sync --locked"
 description = "Запустить бота без Docker"
 run = "uv run ping2offer run"
 
+[tasks.pair]
+description = "Код привязки преподавателя"
+run = "uv run ping2offer pair"
+
+[tasks.backup]
+description = "Резервная копия базы в data/"
+run = "uv run ping2offer backup"
+
 [tasks.test]
 description = "Тесты"
 run = "uv run pytest"
