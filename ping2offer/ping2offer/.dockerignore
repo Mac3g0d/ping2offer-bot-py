@@ -1,0 +1,14 @@
+*
+!Dockerfile
+!course.json
+!questions.json
+!quiz.mjs
+!awards.mjs
+!db.mjs
+!bot.mjs
+!main.mjs
+!admin.mjs
+!test
+!test/bot.test.mjs
+!test/daily.test.mjs
+!test/original.json
