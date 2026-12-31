@@ -34,11 +34,11 @@ if [ "$(id -u)" -eq 0 ]; then chown "$uid:$gid" private/token; fi
 docker compose up -d --build --force-recreate
 for _ in {1..20}; do
   if docker compose logs --tail 20 bot 2>&1 | grep -q 'Готов к работе'; then
-    docker compose exec -T bot node admin.mjs pair
+    docker compose exec -T bot ping2offer pair
     exit 0
   fi
   sleep 1
 done
 docker compose logs --tail 10 bot
-echo 'Проверь доступ к Telegram и токен. Для повторной привязки выполни docker compose exec bot node admin.mjs pair'
+echo 'Проверь доступ к Telegram и токен. Для повторной привязки выполни docker compose exec bot ping2offer pair'
 exit 1

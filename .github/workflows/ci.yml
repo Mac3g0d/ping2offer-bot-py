@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Линтер и тесты
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - run: mise run install
+      - run: mise run lint
+      - run: mise run test
+
+  docker:
+    name: Docker-образ
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: bash -n setup.sh
+      - run: docker build -t ping2offer .
+      # Те же ограничения, что в compose.yaml: чужой UID и файловая система только для чтения
+      - name: Проверить запуск
+        run: >
+          docker run --rm --read-only --cap-drop ALL --user 1234:1234
+          --tmpfs /app/data:uid=1234,gid=1234,mode=700
+          ping2offer ping2offer backup
