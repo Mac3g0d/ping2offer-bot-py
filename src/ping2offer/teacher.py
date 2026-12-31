@@ -1,12 +1,13 @@
 """Меню преподавателя: заявки, этапы, медали, собеседования, должности, группа."""
 
 import re
-from sqlite3 import Row
-from uuid import uuid4
+from uuid import UUID
 
 from .awards import INTERVIEW_XP
 from .core import Core, Request, visibility_button
-from .text import AWARDS_BUTTON, HOME, btn, clean, paged
+from .course import PENDING
+from .models import EarnedMedal, Medal, Person
+from .text import AWARDS_BUTTON, HOME, Keyboard, btn, clean, paged
 
 MEDAL_LIMITS = (26, 35, 360)
 JOB_LIMIT = 64
@@ -74,11 +75,11 @@ class Teacher:
         elif route := self._person_routes.get(r.op):
             q = self.db.person(r.int(0))
             await (route(r, q) if q else self.core.stale(r.uid))
-        elif not await self.core.activity.handle(r.uid, True, ":".join((r.op, *r.args))):
+        elif not await self.core.activity.handle(r.viewer, True, ":".join((r.op, *r.args))):
             await self.home(r)
 
     async def home(self, r: Request) -> None:
-        n = self.db.scalar("SELECT COUNT(*) FROM people WHERE step=-1")
+        n = self.db.count(Person, Person.step == PENDING)
         group = "Группа подключена" if self.db.val("group") else "Группа пока не подключена"
         keys = [
             [btn(f"Заявки · {n}", "pending:0"), btn("Ученики", "list:0")],
@@ -137,11 +138,7 @@ class Teacher:
     async def unlink(self, r: Request) -> None:
         if r.arg(0) != self.db.val("group") or r.arg(1) != self.db.val("post"):
             return await self.core.stale(r.uid)
-        with self.db.tx():
-            self.db.set("group", "")
-            self.db.set("post", "")
-            # Согласие на показ должности относилось к отключённой группе.
-            self.db.run("UPDATE jobs SET visible=0,token=hex(randomblob(16))")
+        self.db.detach_group()
         await self.settings(r.uid)
 
     async def refresh(self, r: Request) -> None:
@@ -170,62 +167,67 @@ class Teacher:
             text = f"Добавлена медаль «{fields[1]}». Она появилась у всех в коллекции."
         await self.core.send(r.uid, text, [HOME])
 
-    async def shelf(self, r: Request) -> None:
+    async def _owner(self, r: Request) -> tuple[bool, Person | None]:
+        """Чью коллекцию показать. 0 в кнопке означает общий каталог."""
         q = self.db.person(r.int(0))
-        if r.int(0) != 0 and (not q or q["step"] < 0):
-            return await self.core.stale(r.uid)
-        title = f"🎖 Медали · {q['alias']}" if q else "🎖 Каталог медалей"
-        await self.core.show_shelf(r.uid, q["id"] if q else 0, title, r.int(1), teacher=True)
+        found = r.int(0) == 0 or (q is not None and q.step >= 0)
+        if not found:
+            await self.core.stale(r.uid)
+        return found, q
+
+    async def shelf(self, r: Request) -> None:
+        found, q = await self._owner(r)
+        if found:
+            title = f"🎖 Медали · {q.alias}" if q else "🎖 Каталог медалей"
+            await self.core.show_shelf(r, q, title, teacher=True)
 
     async def item(self, r: Request) -> None:
-        q = self.db.person(r.int(0))
-        if r.int(0) != 0 and (not q or q["step"] < 0):
-            return await self.core.stale(r.uid)
+        found, q = await self._owner(r)
 
-        def give(medal: Row) -> list:
-            if not q or medal["at"]:
+        def give(medal: Medal, earned: EarnedMedal | None) -> Keyboard:
+            if not q or earned:
                 return []
-            return [[btn(f"Выдать медаль ученику {q['alias']}", f"give:{q['id']}:{medal['id']}")]]
+            return [[btn(f"Выдать медаль ученику {q.alias}", f"give:{q.telegram_id}:{medal.id}")]]
 
-        await self.core.show_medal(r.uid, q["id"] if q else 0, r.int(1), give)
+        if found:
+            await self.core.show_medal(r, q, give)
 
-    async def ask_medal(self, r: Request, q: Row) -> None:
-        medal = self.db.medal(r.int(1))
-        if not medal or q["step"] < 0:
+    async def ask_medal(self, r: Request, q: Person) -> None:
+        medal = self.db.medal(r.uuid(1))
+        if not medal or q.step < 0:
             return await self.core.stale(r.uid)
-        text = f"Выдать «{medal['title']}»? Получатель: {q['alias']}."
-        button = btn("Подтвердить выдачу", f"grant:{q['id']}:{medal['id']}")
-        await self.core.send(r.uid, text, [[button], card(q["id"])])
+        text = f"Выдать «{medal.title}»? Получатель: {q.alias}."
+        button = btn("Подтвердить выдачу", f"grant:{q.telegram_id}:{medal.id}")
+        await self.core.send(r.uid, text, [[button], card(q.telegram_id)])
 
-    async def grant(self, r: Request, q: Row) -> None:
-        medal = self.db.medal(r.int(1))
-        if not medal or q["step"] < 0:
+    async def grant(self, r: Request, q: Person) -> None:
+        medal = self.db.medal(r.uuid(1))
+        if not medal or q.step < 0:
             return await self.core.stale(r.uid)
-        keys = [card(q["id"]), HOME]
-        if not self.db.award(q["id"], medal["id"]):
+        keys = [card(q.telegram_id), HOME]
+        if not self.db.award(q.id, medal.id):
             await self.core.send(r.uid, "Эта медаль уже выдана.", keys)
             return
         sent = await self.core.notify(
-            q["id"],
-            f"🏅 Новая медаль «{medal['title']}» за тему {medal['topic']}!\nПосмотри коллекцию в профиле.",
+            q.telegram_id,
+            f"🏅 Новая медаль «{medal.title}» за тему {medal.topic}!\nПосмотри коллекцию в профиле.",
             [[AWARDS_BUTTON], HOME],
         )
         status = "Ученик получил личное сообщение." if sent else "Уведомление не доставлено."
-        await self.core.send(r.uid, f"Медаль «{medal['title']}» выдана. {status}", keys)
+        await self.core.send(r.uid, f"Медаль «{medal.title}» выдана. {status}", keys)
 
     # Ученики и этапы
 
     async def people(self, r: Request, pending: bool) -> None:
-        where = "step=-1" if pending else "step>=0"
         rows = []
-        for p in self.db.all(f"SELECT * FROM people WHERE {where} ORDER BY alias"):  # noqa: S608
-            stage = "" if pending else " · " + (self.course.code(p["step"]) or self.course.label(p["step"]))
-            rows.append([btn(p["alias"] + stage, f"person:{p['id']}")])
+        for p in self.db.people(pending):
+            stage = "" if pending else " · " + (self.course.code(p.step) or self.course.label(p.step))
+            rows.append([btn(p.alias + stage, f"person:{p.telegram_id}")])
         title = "Заявки" if pending else "Ученики"
         await self.core.send(r.uid, f"{title} · {len(rows)}", paged(rows, r.int(0), r.op + ":"))
 
-    async def person(self, r: Request, q: Row) -> None:
-        course, uid, step = self.course, q["id"], q["step"]
+    async def person(self, r: Request, q: Person) -> None:
+        course, uid, step = self.course, q.telegram_id, q.step
         keys = []
         if 0 <= step <= course.interviews:
             if step == course.interviews:
@@ -234,53 +236,53 @@ class Teacher:
                 action = "Завершить спринт 4"
             else:
                 action = "Зачесть защиту " + course.stages[step].code
-            keys.append([btn(action, f"set:{uid}:{q['revision']}:{step + 1}:pass")])
+            keys.append([btn(action, f"set:{uid}:{q.revision}:{step + 1}:pass")])
         keys.append([btn("Зачислить на текущий этап" if step < 0 else "Изменить этап", f"pick:{uid}")])
-        text = f"{q['alias']} · {course.label(step)}"
+        text = f"{q.alias} · {course.label(step)}"
         if step >= 0:
-            n = self.quiz.awards.interviews(uid, self.quiz.local(uid).month)
+            n = self.quiz.awards.interviews(q.id, self.quiz.local(q.id).month)
             keys.append([btn("Выдать медаль", f"shelf:{uid}:0")])
             keys.append([btn(f"Собеседования · {n}", f"interviews:{uid}")])
             text += "\n" + course.rank_line(step)
         if step == course.employed:
-            job = self.db.job(uid)
+            job = self.db.job(q.id)
             keys.append([btn("Изменить должность" if job else "Указать должность", f"job:{uid}")])
             if job:
                 keys.append([btn("Удалить должность", f"clearjob:{uid}")])
-                text += f"\n💼 {job['title']}" + (" · на карте" if job["visible"] else " · скрыто от группы")
+                text += f"\n💼 {job.title}" + (" · на карте" if job.visible else " · скрыто от группы")
         keys += [[btn("Отклонить заявку" if step < 0 else "Удалить ученика", f"delete:{uid}")], HOME]
         text += f"\nTelegram ID: {uid}"
         if step < 0:
             text += "\nСверь ID с учеником перед зачислением."
         await self.core.send(r.uid, text, keys)
 
-    async def pick(self, r: Request, q: Row) -> None:
+    async def pick(self, r: Request, q: Person) -> None:
         steps = range(self.course.employed + 1)
-        keys = [[btn(self.course.label(s), f"set:{q['id']}:{q['revision']}:{s}")] for s in steps]
-        text = f"{q['alias']} · Выбери текущий этап. Все предыдущие будут считаться пройденными."
-        await self.core.send(r.uid, text, [*keys, card(q["id"])])
+        keys = [[btn(self.course.label(s), f"set:{q.telegram_id}:{q.revision}:{s}")] for s in steps]
+        text = f"{q.alias} · Выбери текущий этап. Все предыдущие будут считаться пройденными."
+        await self.core.send(r.uid, text, [*keys, card(q.telegram_id)])
 
-    async def ask_step(self, r: Request, q: Row) -> None:
+    async def ask_step(self, r: Request, q: Person) -> None:
         revision, step = r.int(1), r.int(2)
         valid = step is not None and 0 <= step <= self.course.employed
-        if not valid or revision != q["revision"] or q["step"] == step:
+        if not valid or revision != q.revision or q.step == step:
             return await self.core.stale(r.uid)
         label = self.course.label
         text = (
-            f"{q['alias']}\nСейчас: {label(q['step'])}\nПосле изменения: {label(step)}\n"
+            f"{q.alias}\nСейчас: {label(q.step)}\nПосле изменения: {label(step)}\n"
             f"{self.course.rank_line(step)}\n\nЭтап будет виден в группе."
         )
-        if q["step"] == self.course.employed and self.db.job(q["id"]):
+        if q.step == self.course.employed and self.db.job(q.id):
             text += "\nПри смене этапа должность будет удалена."
         suffix = ":pass" if r.arg(3) == "pass" else ""
-        button = btn("Подтвердить", f"move:{q['id']}:{revision}:{step}{suffix}")
-        await self.core.send(r.uid, text, [[button], card(q["id"])])
+        button = btn("Подтвердить", f"move:{q.telegram_id}:{revision}:{step}{suffix}")
+        await self.core.send(r.uid, text, [[button], card(q.telegram_id)])
 
-    async def move(self, r: Request, q: Row) -> None:
-        course, uid, old, new = self.course, q["id"], q["step"], r.int(2)
-        if not self.db.move(uid, r.int(1), new):
+    async def move(self, r: Request, q: Person) -> None:
+        course, uid, old, new = self.course, q.telegram_id, q.step, r.int(2)
+        if not self.db.move(q.id, r.int(1), new):
             return await self.core.stale(r.uid)
-        self.quiz.record(uid, old, new, defense=r.arg(3) == "pass")
+        self.quiz.record(q.id, old, new, defense=r.arg(3) == "pass")
         synced = await self.core.try_sync()
 
         passed = 0 <= old < course.interviews and new == old + 1
@@ -300,7 +302,7 @@ class Teacher:
             keys.insert(0, [btn("🕙 Часовой пояс", "zone")])
         sent = await self.core.notify(uid, "\n".join(text), keys)
 
-        report = f"{q['alias']} · {course.label(new)}\n{course.rank_line(new)}"
+        report = f"{q.alias} · {course.label(new)}\n{course.rank_line(new)}"
         if not synced:
             report += "\nИзменение сохранено, но карта не обновилась. Проверь настройки группы."
         if not sent:
@@ -308,16 +310,16 @@ class Teacher:
         job = [[btn("Указать должность", f"job:{uid}")]] if new == course.employed else []
         await self.core.send(r.uid, report, [*job, card(uid), HOME])
 
-    async def ask_delete(self, r: Request, q: Row) -> None:
-        text = f"Удалить запись «{q['alias']}», прогресс и все награды без возможности отмены?"
-        button = btn("Подтвердить удаление", f"remove:{q['id']}:{q['revision']}:{q['joined']}")
-        await self.core.send(r.uid, text, [[button], card(q["id"])])
+    async def ask_delete(self, r: Request, q: Person) -> None:
+        text = f"Удалить запись «{q.alias}», прогресс и все награды без возможности отмены?"
+        button = btn("Подтвердить удаление", f"remove:{q.telegram_id}:{q.revision}:{int(q.created_at.timestamp())}")
+        await self.core.send(r.uid, text, [[button], card(q.telegram_id)])
 
-    async def remove(self, r: Request, q: Row) -> None:
-        if q["revision"] != r.int(1) or q["joined"] != r.int(2):
+    async def remove(self, r: Request, q: Person) -> None:
+        if q.revision != r.int(1) or int(q.created_at.timestamp()) != r.int(2):
             return await self.home(r)
         with self.db.tx():
-            self.db.run("DELETE FROM people WHERE id=?", q["id"])
+            self.db.remove(q)
             self.db.set("dirty", 1)
         synced = await self.core.try_sync()
         note = "" if synced else " Карта пока не обновилась. Бот повторит попытку."
@@ -325,47 +327,47 @@ class Teacher:
 
     # Собеседования
 
-    async def interviews(self, r: Request, q: Row) -> None:
-        if q["step"] < 0:
+    async def interviews(self, r: Request, q: Person) -> None:
+        if q.step < 0:
             return await self.home(r)
-        uid = q["id"]
-        month = self.quiz.local(uid).month
-        n = self.quiz.awards.interviews(uid, month)
+        uid = q.telegram_id
+        month = self.quiz.local(q.id).month
+        n = self.quiz.awards.interviews(q.id, month)
         nonce = self.core.start_flow(r.uid, "interviews", target=uid, n=n, month=month)
         choices = [btn("Добавить 1", f"iv:{uid}:{nonce}:1")]
         if n:
             choices.append(btn("Убрать 1", f"iv:{uid}:{nonce}:-1"))
         text = (
-            f"{q['alias']} · Собеседования · {month}\nПодтверждено за месяц · {n}\n"
+            f"{q.alias} · Собеседования · {month}\nПодтверждено за месяц · {n}\n"
             f"В общем рейтинге · +{n * INTERVIEW_XP} XP\n\n"
             "Учитывай каждую состоявшуюся встречу с работодателем один раз. "
             "В конце месяца все лидеры получат ещё по 100 XP."
         )
         await self.core.send(r.uid, text, [choices, card(uid), HOME])
 
-    def _interview_valid(self, r: Request, q: Row, kind: str) -> bool:
+    def _interview_valid(self, r: Request, q: Person, kind: str) -> bool:
         """Форма актуальна: тот же ученик, месяц не сменился, число никто не изменил."""
-        month = self.quiz.local(q["id"]).month
-        n = self.quiz.awards.interviews(q["id"], month)
-        return q["step"] >= 0 and r.confirmed(kind, r.arg(1), target=q["id"], month=month, n=n)
+        month = self.quiz.local(q.id).month
+        n = self.quiz.awards.interviews(q.id, month)
+        return q.step >= 0 and r.confirmed(kind, r.arg(1), target=q.telegram_id, month=month, n=n)
 
-    async def ask_interview(self, r: Request, q: Row) -> None:
+    async def ask_interview(self, r: Request, q: Person) -> None:
         delta = r.int(2)
         if not self._interview_valid(r, q, "interviews") or delta not in (1, -1) or r.flow["n"] + delta < 0:
             return await self.core.stale(r.uid)
-        uid, n, month = q["id"], r.flow["n"], r.flow["month"]
+        uid, n, month = q.telegram_id, r.flow["n"], r.flow["month"]
         nonce = self.core.start_flow(r.uid, "ivok", target=uid, n=n, month=month, next=n + delta)
         text = (
-            f"{q['alias']} · {month}\nСобеседования за месяц · {n} → {n + delta}\n"
+            f"{q.alias} · {month}\nСобеседования за месяц · {n} → {n + delta}\n"
             f"Общий рейтинг · {xp_change(delta)}\nУченик получит уведомление."
         )
         again = [btn("Собеседования", f"interviews:{uid}")]
         await self.core.send(r.uid, text, [[btn("Подтвердить", f"ivok:{uid}:{nonce}")], again, card(uid)])
 
-    async def save_interview(self, r: Request, q: Row) -> None:
-        uid = q["id"]
+    async def save_interview(self, r: Request, q: Person) -> None:
+        uid = q.telegram_id
         if not self._interview_valid(r, q, "ivok") or not self.quiz.awards.confirm(
-            uid, r.flow["month"], r.flow["next"]
+            q.id, r.flow["month"], r.flow["next"]
         ):
             return await self.core.stale(r.uid)
         text = (
@@ -373,22 +375,22 @@ class Teacher:
             f"Общий рейтинг · {xp_change(r.flow['next'] - r.flow['n'])}"
         )
         sent = await self.core.notify(uid, text, [[AWARDS_BUTTON], HOME])
-        report = f"{q['alias']}\n{text}" + ("" if sent else "\nУведомление не доставлено.")
+        report = f"{q.alias}\n{text}" + ("" if sent else "\nУведомление не доставлено.")
         again = [btn("Собеседования", f"interviews:{uid}")]
         await self.core.send(r.uid, report, [again, card(uid), HOME])
 
     # Должность выпускника
 
-    async def ask_job(self, r: Request, q: Row) -> None:
-        if q["step"] != self.course.employed:
+    async def ask_job(self, r: Request, q: Person) -> None:
+        if q.step != self.course.employed:
             return await self.home(r)
-        self.core.start_flow(r.uid, "job", target=q["id"], revision=q["revision"])
-        text = f"Укажи должность выпускника {q['alias']} без названия компании. Например, Network Operations Engineer."
-        await self.core.send(r.uid, text, [card(q["id"]), HOME])
+        self.core.start_flow(r.uid, "job", target=q.telegram_id, revision=q.revision)
+        text = f"Укажи должность выпускника {q.alias} без названия компании. Например, Network Operations Engineer."
+        await self.core.send(r.uid, text, [card(q.telegram_id), HOME])
 
     async def job_title(self, r: Request) -> None:
         q = self.db.person(r.flow["target"])
-        if not q or q["revision"] != r.flow["revision"] or q["step"] != self.course.employed:
+        if not q or q.revision != r.flow["revision"] or q.step != self.course.employed:
             return await self.core.stale(r.uid)
         title = clean(r.text)
         forbidden = re.search(r"[@<>\r\n]|https?:", r.text, re.IGNORECASE)
@@ -396,62 +398,50 @@ class Teacher:
             text = "Введи только должность одной строкой до 64 знаков, без ссылок и названия компании."
             await self.core.send(r.uid, text, [HOME])
             return
-        nonce = self.core.start_flow(r.uid, "savejob", target=q["id"], revision=q["revision"], title=title)
-        text = (
-            f"{q['alias']} · {title}\n\nУченик получит должность в личном профиле и сам решит, показывать ли её группе."
-        )
-        await self.core.send(r.uid, text, [[btn("Сохранить должность", f"savejob:{q['id']}:{nonce}")], HOME])
+        nonce = self.core.start_flow(r.uid, "savejob", target=q.telegram_id, revision=q.revision, title=title)
+        text = f"{q.alias} · {title}\n\nУченик получит должность в личном профиле и сам решит, показывать ли её группе."
+        await self.core.send(r.uid, text, [[btn("Сохранить должность", f"savejob:{q.telegram_id}:{nonce}")], HOME])
 
-    async def save_job(self, r: Request, q: Row) -> None:
-        if q["step"] != self.course.employed:
+    async def save_job(self, r: Request, q: Person) -> None:
+        if q.step != self.course.employed:
             return await self.home(r)
-        if not r.confirmed("savejob", r.arg(1), target=q["id"], revision=q["revision"]):
+        if not r.confirmed("savejob", r.arg(1), target=q.telegram_id, revision=q.revision):
             return await self.core.stale(r.uid)
-        note = await self._change_job(q["id"], r.flow["title"])
-        job = self.db.job(q["id"])
+        note = await self._change_job(q.id, r.flow["title"])
+        job = self.db.job(q.id)
         text = (
-            f"🎓 Alumni\n💼 {job['title']}\n\n"
+            f"🎓 Alumni\n💼 {job.title}\n\n"
             "Должность скрыта от группы. Ты можешь показать её на карте и позже снова скрыть."
         )
-        sent = await self.core.notify(q["id"], text, [visibility_button(job), HOME])
+        sent = await self.core.notify(q.telegram_id, text, [visibility_button(job), HOME])
         await self._job_report(r, q, "Должность сохранена в личном профиле." + note, sent)
 
-    async def ask_drop_job(self, r: Request, q: Row) -> None:
-        if q["step"] != self.course.employed:
+    async def ask_drop_job(self, r: Request, q: Person) -> None:
+        if q.step != self.course.employed:
             return await self.home(r)
-        job = self.db.job(q["id"])
+        job = self.db.job(q.id)
         if not job:
             return await self.core.stale(r.uid)
-        text = f"Удалить должность из профиля {q['alias']} и с карты группы?"
-        button = btn("Удалить должность", f"dropjob:{q['id']}:{job['token']}")
-        await self.core.send(r.uid, text, [[button], card(q["id"])])
+        text = f"Удалить должность из профиля {q.alias} и с карты группы?"
+        button = btn("Удалить должность", f"dropjob:{q.telegram_id}:{job.token}")
+        await self.core.send(r.uid, text, [[button], card(q.telegram_id)])
 
-    async def drop_job(self, r: Request, q: Row) -> None:
-        if q["step"] != self.course.employed:
+    async def drop_job(self, r: Request, q: Person) -> None:
+        if q.step != self.course.employed:
             return await self.home(r)
-        job = self.db.job(q["id"])
-        if not job or job["token"] != r.arg(1):
+        job = self.db.job(q.id)
+        if not job or job.token != r.arg(1):
             return await self.core.stale(r.uid)
-        note = await self._change_job(q["id"], None)
-        sent = await self.core.notify(q["id"], "Должность удалена из твоего профиля.")
+        note = await self._change_job(q.id, None)
+        sent = await self.core.notify(q.telegram_id, "Должность удалена из твоего профиля.")
         await self._job_report(r, q, "Должность удалена." + note, sent)
 
-    async def _change_job(self, uid: int, title: str | None) -> str:
-        """Новая должность всегда скрыта. Возвращает примечание, если карта не обновилась."""
-        before = self.db.job(uid)
-        was_visible = before is not None and before["visible"]
-        with self.db.tx():
-            if title is None:
-                self.db.run("DELETE FROM jobs WHERE person=?", uid)
-            else:
-                self.db.run("INSERT OR REPLACE INTO jobs(person,title,token) VALUES(?,?,?)", uid, title, str(uuid4()))
-            self.db.run("UPDATE people SET revision=revision+1 WHERE id=?", uid)
-            if was_visible:
-                self.db.set("dirty", 1)
-        if was_visible and not await self.core.try_sync():
+    async def _change_job(self, person_id: UUID, title: str | None) -> str:
+        """Возвращает примечание, если карта должна была измениться, но не обновилась."""
+        if self.db.set_job(person_id, title) and not await self.core.try_sync():
             return " Закреп обновится позже."
         return ""
 
-    async def _job_report(self, r: Request, q: Row, text: str, sent: bool) -> None:
+    async def _job_report(self, r: Request, q: Person, text: str, sent: bool) -> None:
         text += "" if sent else " Уведомление не доставлено."
-        await self.core.send(r.uid, text, [card(q["id"]), HOME])
+        await self.core.send(r.uid, text, [card(q.telegram_id), HOME])

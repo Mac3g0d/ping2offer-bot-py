@@ -12,11 +12,23 @@ from pydantic import ValidationError
 from .app import App
 from .clock import now_ms
 from .course import Course
-from .db import Database
+from .db import Database, copy_database, make_engine
+from .migrate import upgrade
 from .settings import ConfigError, Settings
 from .telegram import Telegram, TelegramError
 
 PAIR_TTL_MS = 600_000
+
+
+def open_database(settings: Settings) -> Database:
+    course = Course.load(settings.course_file)
+    engine = make_engine(settings.database)
+    try:
+        upgrade(engine, backup_dir=settings.data_dir)
+        return Database(engine, course)
+    except BaseException:
+        engine.dispose()
+        raise
 
 
 async def run(settings: Settings, db: Database) -> None:
@@ -47,7 +59,7 @@ def pair(db: Database) -> int:
 
 def backup(settings: Settings, db: Database) -> int:
     path = settings.data_dir / f"backup-{now_ms()}.sqlite"
-    db.backup(path)
+    copy_database(db.engine, path)
     print(path.resolve())
     return 0
 
@@ -62,7 +74,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         settings = Settings()
-        db = Database(settings.database, Course.load(settings.course_file))
+        db = open_database(settings)
         try:
             if command == "pair":
                 return pair(db)

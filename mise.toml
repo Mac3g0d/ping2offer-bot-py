@@ -20,6 +20,18 @@ run = "uv run ping2offer pair"
 description = "Резервная копия базы в data/"
 run = "uv run ping2offer backup"
 
+[tasks.migration]
+description = "Новая миграция по изменениям в models.py: mise run migration \"описание\""
+run = """
+set -e
+export DATA_DIR=$(mktemp -d) # сравниваем с чистой базой, рабочую не трогаем
+trap 'rm -rf "$DATA_DIR"' EXIT
+uv run alembic upgrade head
+uv run alembic revision --autogenerate --rev-id "$(printf %04d $(($(ls src/ping2offer/migrations/versions/*.py | wc -l) + 1)))" -m "$usage_description"
+"""
+usage = 'arg "<description>" help="Что меняется"'
+shell = "bash -c"
+
 [tasks.test]
 description = "Тесты"
 run = "uv run pytest"

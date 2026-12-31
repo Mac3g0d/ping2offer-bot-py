@@ -6,9 +6,12 @@ readme = "README.md"
 requires-python = ">=3.13"
 license-files = ["LICENSE"]
 dependencies = [
+    "advanced-alchemy[uuid]>=1.12.0",
+    "alembic>=1.20.1",
     "httpx>=0.28",
     "pydantic>=2.10",
     "pydantic-settings>=2.7",
+    "sqlalchemy>=2.1.10",
     "tzdata>=2025.1", # в slim-образах нет системной базы часовых поясов
 ]
 
@@ -17,7 +20,9 @@ ping2offer = "ping2offer.cli:main"
 
 [dependency-groups]
 dev = [
+    "polyfactory>=3.5.1",
     "pytest>=8.3",
+    "pytest-alembic>=0.13.2",
     "pytest-asyncio>=0.25",
     "ruff>=0.9",
 ]
@@ -31,9 +36,14 @@ packages = ["src/ping2offer"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-filterwarnings = ["error"]
+filterwarnings = [
+    "error",
+    # Advanced Alchemy 1.12 ещё использует декоратор, устаревший в SQLAlchemy 2.1.
+    "ignore:The declarative_mixin decorator:DeprecationWarning",
+]
 
 [tool.ruff]
 line-length = 120
@@ -47,4 +57,4 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S101", "S105", "S106"]
+"tests/**" = ["S101", "S105", "S106"]

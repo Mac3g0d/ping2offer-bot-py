@@ -1,197 +1,263 @@
-"""База SQLite: схема, транзакции, перемещение по этапам, медали, карта группы.
+"""Доступ к базе: транзакции, настройки, этапы, медали, карта группы."""
 
-Схема совместима с базой прежней версии бота на Node.js.
-"""
-
+import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
-from .course import Course
+from advanced_alchemy.base import AdvancedDeclarativeBase
+from sqlalchemy import Engine, and_, create_engine, delete, event, func, select, update
+from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy.orm import Session, sessionmaker
+
+from .course import PENDING, Course
+from .models import Badge, EarnedMedal, Event, Job, Medal, Person, Setting
 from .settings import ConfigError
 from .text import russian_key, tg_len
-
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS people(id INTEGER PRIMARY KEY, alias TEXT NOT NULL, step INTEGER NOT NULL DEFAULT -1,
-  revision INTEGER NOT NULL DEFAULT 0, joined INTEGER DEFAULT(unixepoch()));
-CREATE TABLE IF NOT EXISTS medals(id INTEGER PRIMARY KEY, topic TEXT NOT NULL UNIQUE, title TEXT NOT NULL,
-  task TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS jobs(person INTEGER PRIMARY KEY REFERENCES people(id) ON DELETE CASCADE,
-  title TEXT NOT NULL, visible INTEGER NOT NULL DEFAULT 0, token TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS earned(person INTEGER REFERENCES people ON DELETE CASCADE,
-  medal INTEGER REFERENCES medals, at INTEGER DEFAULT(unixepoch()), PRIMARY KEY(person,medal));
-CREATE TABLE IF NOT EXISTS events(person INTEGER REFERENCES people ON DELETE CASCADE,
-  kind TEXT, detail TEXT, at INTEGER DEFAULT(unixepoch()));
-CREATE TABLE IF NOT EXISTS badges(person INTEGER REFERENCES people ON DELETE CASCADE,
-  title TEXT, PRIMARY KEY(person,title));
-CREATE TABLE IF NOT EXISTS shares(person INTEGER, medal INTEGER, PRIMARY KEY(person,medal),
-  FOREIGN KEY(person,medal) REFERENCES earned(person,medal) ON DELETE CASCADE);
-
--- muted: 0 рассылка включена, 1 отключена учеником, 2 ученик заблокировал бота
-CREATE TABLE IF NOT EXISTS prefs(person INTEGER PRIMARY KEY REFERENCES people ON DELETE CASCADE,
-  zone TEXT NOT NULL DEFAULT 'Europe/Moscow', pending TEXT, until_day TEXT, joined_day TEXT,
-  muted INTEGER NOT NULL DEFAULT 0, last_send TEXT, attempt INTEGER DEFAULT 0, tries INTEGER DEFAULT 0);
-CREATE TABLE IF NOT EXISTS quiz(person INTEGER REFERENCES people ON DELETE CASCADE,
-  kind TEXT, period TEXT, slot INTEGER, section TEXT, question INTEGER, token TEXT UNIQUE, body TEXT,
-  choice INTEGER, correct INTEGER, xp INTEGER, streak INTEGER, answered TEXT,
-  PRIMARY KEY(person,kind,period,slot));
-CREATE INDEX IF NOT EXISTS quiz_days ON quiz(answered,person);
-CREATE TABLE IF NOT EXISTS blitz_sets(week TEXT PRIMARY KEY, items TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS gratitude(actor INTEGER REFERENCES people ON DELETE CASCADE,
-  helper INTEGER REFERENCES people ON DELETE CASCADE, month TEXT, PRIMARY KEY(actor,helper,month));
-CREATE TABLE IF NOT EXISTS milestones(person INTEGER REFERENCES people ON DELETE CASCADE,
-  event TEXT, day TEXT, PRIMARY KEY(person,event));
-
-CREATE TABLE IF NOT EXISTS interviews(person INTEGER REFERENCES people ON DELETE CASCADE,
-  month TEXT NOT NULL, n INTEGER NOT NULL CHECK(n>=0), PRIMARY KEY(person,month));
-CREATE TABLE IF NOT EXISTS nominations(person INTEGER REFERENCES people ON DELETE CASCADE,
-  month TEXT NOT NULL, kind TEXT NOT NULL, xp INTEGER NOT NULL, PRIMARY KEY(person,month,kind));
-CREATE INDEX IF NOT EXISTS nomination_month ON nominations(month);
-CREATE TEMP VIEW IF NOT EXISTS earned_xp AS
-  SELECT person, substr(answered,1,7) AS period, xp FROM quiz WHERE answered IS NOT NULL
-  UNION ALL SELECT person, NULL, xp FROM nominations
-  UNION ALL SELECT person, NULL, 20*n FROM interviews;
-"""
 
 BADGES = ((3, "🥉 Коллекционер"), (5, "🥈 Энтузиаст"), (10, "🥇 Эксперт"))
 BOARD_LIMIT = 4000
 BOARD_TITLE = "🌐 Путь сетевого инженера"
 
 
+def make_engine(path: Path | None = None) -> Engine:
+    """Движок SQLite. Без пути — база в памяти."""
+    if path:
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    engine = create_engine(
+        f"sqlite:///{path or ':memory:'}",
+        connect_args={"timeout": 5},
+        json_serializer=partial(json.dumps, ensure_ascii=False),
+    )
+
+    @event.listens_for(engine, "connect")
+    def on_connect(connection: sqlite3.Connection, _: Any) -> None:
+        connection.isolation_level = None  # транзакциями управляет SQLAlchemy, а не драйвер
+        connection.execute("PRAGMA foreign_keys=ON")
+
+    @event.listens_for(engine, "begin")
+    def on_begin(connection: Any) -> None:
+        # Сразу берём блокировку записи: рядом могут работать команды pair и backup.
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+    return engine
+
+
+def copy_database(engine: Engine, path: Path) -> None:
+    """Согласованный снимок работающей базы."""
+    path.touch(mode=0o600, exist_ok=False)
+    source, target = engine.raw_connection(), sqlite3.connect(path)
+    try:
+        source.driver_connection.backup(target)
+    finally:
+        target.close()
+        source.close()
+
+
 class Database:
-    def __init__(self, path: Path | str, course: Course):
+    def __init__(self, engine: Engine, course: Course):
+        self.engine = engine
         self.course = course
-        if isinstance(path, Path):
-            path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        self.conn = sqlite3.connect(path, timeout=5, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        try:
-            self.conn.execute("PRAGMA foreign_keys=ON")
-            self.conn.executescript(SCHEMA)
-            self._sync_course()
-        except BaseException:
-            self.conn.close()
-            raise
+        self._sessions = sessionmaker(engine, expire_on_commit=False)
+        self._active: Session | None = None
+        self._sync_course()
 
     def _sync_course(self) -> None:
         codes = ",".join(s.code for s in self.course.stages)
-        with self.tx():
+        with self.tx() as s:
             saved = self.val("codes")
-            if saved and saved != codes and self.get("SELECT 1 FROM people WHERE step>=0"):
+            if saved and saved != codes and s.scalar(select(Person.id).where(Person.step >= 0).limit(1)):
                 raise ConfigError("Для смены структуры спринтов после зачисления нужен перенос этапов.")
             self.set("codes", codes)
             for medal in self.course.medals:
                 self.add_medal(*medal)
 
     def close(self) -> None:
-        self.conn.close()
-
-    def run(self, sql: str, *args: Any) -> int:
-        """Выполняет запрос и возвращает число изменённых строк."""
-        return self.conn.execute(sql, args).rowcount
-
-    def get(self, sql: str, *args: Any) -> sqlite3.Row | None:
-        return self.conn.execute(sql, args).fetchone()
-
-    def all(self, sql: str, *args: Any) -> list[sqlite3.Row]:
-        return self.conn.execute(sql, args).fetchall()
-
-    def scalar(self, sql: str, *args: Any) -> Any:
-        row = self.get(sql, *args)
-        return row[0] if row else None
+        self.engine.dispose()
 
     @contextmanager
-    def tx(self) -> Iterator[None]:
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self.conn.execute("ROLLBACK")
-            raise
-        self.conn.execute("COMMIT")
+    def tx(self) -> Iterator[Session]:
+        """Транзакция. Вложенный вызов присоединяется к внешней.
 
-    def backup(self, path: Path) -> None:
-        target = sqlite3.connect(path)
-        try:
-            self.conn.backup(target)
-        finally:
-            target.close()
+        Внутри нельзя вызывать await: другая задача попала бы в чужую транзакцию.
+        Объекты после выхода остаются снимками, их можно читать, но не менять.
+        """
+        if self._active:
+            yield self._active
+            return
+        with self._sessions.begin() as session:
+            self._active = session
+            try:
+                yield session
+            finally:
+                self._active = None
+
+    def insert_new(self, model: type[AdvancedDeclarativeBase], **values: Any) -> bool:
+        """Добавляет запись. False, если такая уже есть."""
+        with self.tx() as s:
+            return s.execute(insert(model).values(**values).on_conflict_do_nothing()).rowcount > 0
 
     # Настройки бота
 
     def val(self, key: str) -> str | None:
-        return self.scalar("SELECT v FROM settings WHERE k=?", key)
+        with self.tx() as s:
+            return s.scalar(select(Setting.value).where(Setting.key == key))
 
     def int_val(self, key: str) -> int:
         return int(self.val(key) or 0)
 
     def set(self, key: str, value: Any) -> None:
-        self.run("INSERT OR REPLACE INTO settings VALUES(?,?)", key, str(value))
+        with self.tx() as s:
+            query = insert(Setting).values(key=key, value=str(value))
+            s.execute(query.on_conflict_do_update(index_elements=["key"], set_={"value": query.excluded.value}))
 
     # Ученики
 
-    def person(self, uid: int | None) -> sqlite3.Row | None:
-        return self.get("SELECT * FROM people WHERE id=?", uid)
+    def person(self, telegram_id: int | None) -> Person | None:
+        with self.tx() as s:
+            return s.scalar(select(Person).where(Person.telegram_id == telegram_id))
 
-    def job(self, uid: int) -> sqlite3.Row | None:
-        return self.get("SELECT * FROM jobs WHERE person=?", uid)
+    def people(self, pending: bool = False) -> Sequence[Person]:
+        condition = Person.step == PENDING if pending else Person.step >= 0
+        with self.tx() as s:
+            return s.scalars(select(Person).where(condition).order_by(Person.alias)).all()
 
-    def move(self, uid: int, revision: int | None, step: int | None) -> bool:
+    def other_aliases(self, telegram_id: int) -> Sequence[str]:
+        with self.tx() as s:
+            return s.scalars(select(Person.alias).where(Person.telegram_id != telegram_id)).all()
+
+    def apply(self, telegram_id: int, alias: str) -> None:
+        with self.tx() as s:
+            s.add(Person(telegram_id=telegram_id, alias=alias))
+
+    def rename(self, person: Person, alias: str) -> None:
+        with self.tx() as s:
+            s.execute(update(Person).where(Person.id == person.id).values(alias=alias, revision=Person.revision + 1))
+            if person.step >= 0:
+                self.set("dirty", 1)
+
+    def remove(self, person: Person) -> None:
+        with self.tx() as s:
+            s.execute(delete(Person).where(Person.id == person.id))
+
+    def move(self, person_id: UUID, revision: int | None, step: int | None) -> bool:
         """Меняет этап, если запись не изменилась с момента показа кнопки."""
         if step is None or not 0 <= step <= self.course.employed:
             return False
-        with self.tx():
-            changed = self.run(
-                "UPDATE people SET step=?, revision=revision+1 WHERE id=? AND revision=? AND step<>?",
-                step, uid, revision, step,
-            )  # fmt: skip
+        with self.tx() as s:
+            changed = s.execute(
+                update(Person)
+                .where(Person.id == person_id, Person.revision == revision, Person.step != step)
+                .values(step=step, revision=Person.revision + 1)
+            ).rowcount
             if not changed:
                 return False
             if step != self.course.employed:
-                self.run("DELETE FROM jobs WHERE person=?", uid)
-            self.run("INSERT INTO events(person,kind,detail) VALUES(?,'stage',?)", uid, str(step))
+                s.execute(delete(Job).where(Job.person_id == person_id))
+            s.add(Event(person_id=person_id, kind="stage", detail=str(step)))
             self.set("dirty", 1)
         return True
 
+    # Должности
+
+    def job(self, person_id: UUID) -> Job | None:
+        with self.tx() as s:
+            return s.scalar(select(Job).where(Job.person_id == person_id))
+
+    def set_job(self, person_id: UUID, title: str | None) -> bool:
+        """Заменяет или удаляет должность. Новая всегда скрыта. True, если изменилась карта группы."""
+        before = self.job(person_id)
+        was_visible = before is not None and before.visible
+        with self.tx() as s:
+            s.execute(delete(Job).where(Job.person_id == person_id))
+            if title is not None:
+                s.add(Job(person_id=person_id, title=title))
+            s.execute(update(Person).where(Person.id == person_id).values(revision=Person.revision + 1))
+            if was_visible:
+                self.set("dirty", 1)
+        return was_visible
+
+    def show_job(self, job: Job, visible: bool) -> None:
+        with self.tx() as s:
+            s.execute(update(Job).where(Job.id == job.id).values(visible=visible, token=str(uuid4())))
+            self.set("dirty", 1)
+
+    def detach_group(self) -> None:
+        with self.tx() as s:
+            self.set("group", "")
+            self.set("post", "")
+            # Согласие на показ должности относилось к отключённой группе.
+            for job in s.scalars(select(Job)):
+                job.visible = False
+                job.token = str(uuid4())
+
     # Медали
 
-    def medal(self, mid: int | None) -> sqlite3.Row | None:
-        return self.get("SELECT * FROM medals WHERE id=?", mid)
+    def medal(self, medal_id: UUID | None) -> Medal | None:
+        with self.tx() as s:
+            return s.get(Medal, medal_id) if medal_id else None
 
     def add_medal(self, topic: str, title: str, task: str) -> bool:
-        return self.run("INSERT OR IGNORE INTO medals(topic,title,task) VALUES(?,?,?)", topic, title, task) > 0
+        return self.insert_new(Medal, topic=topic, title=title, task=task)
 
-    def award(self, uid: int, mid: int) -> bool:
+    def collection(self, person_id: UUID | None) -> list[tuple[Medal, EarnedMedal | None]]:
+        """Весь каталог с отметками о получении."""
+        owned = and_(EarnedMedal.medal_id == Medal.id, EarnedMedal.person_id == person_id)
+        with self.tx() as s:
+            rows = s.execute(select(Medal, EarnedMedal).outerjoin(EarnedMedal, owned).order_by(Medal.id))
+            return [(medal, earned) for medal, earned in rows]
+
+    def earned(self, person_id: UUID, medal_id: UUID | None) -> EarnedMedal | None:
+        with self.tx() as s:
+            return s.scalar(
+                select(EarnedMedal).where(EarnedMedal.person_id == person_id, EarnedMedal.medal_id == medal_id)
+            )
+
+    def medal_count(self, person_id: UUID) -> int:
+        return self.count(EarnedMedal, EarnedMedal.person_id == person_id)
+
+    def badges(self, person_id: UUID) -> Sequence[str]:
+        with self.tx() as s:
+            return s.scalars(select(Badge.title).where(Badge.person_id == person_id).order_by(Badge.title)).all()
+
+    def mark_shared(self, earned: EarnedMedal) -> None:
+        with self.tx() as s:
+            s.execute(update(EarnedMedal).where(EarnedMedal.id == earned.id).values(shared=True))
+
+    def award(self, person_id: UUID, medal_id: UUID) -> bool:
         """Выдаёт медаль и знаки за размер коллекции. False, если уже выдана."""
-        with self.tx():
-            total = self.scalar("SELECT COUNT(*) FROM medals")
-            added = self.run(
-                "INSERT OR IGNORE INTO earned(person,medal) SELECT id,? FROM people "
-                "WHERE id=? AND step>=0 AND EXISTS(SELECT 1 FROM medals WHERE id=?)",
-                mid, uid, mid,
-            )  # fmt: skip
-            if not added:
+        with self.tx() as s:
+            enrolled = s.scalar(select(Person.id).where(Person.id == person_id, Person.step >= 0))
+            if not enrolled or not s.get(Medal, medal_id):
                 return False
-            count = self.scalar("SELECT COUNT(*) FROM earned WHERE person=?", uid)
-            for limit, title in (*BADGES, (total, "💎 Полная коллекция")):
+            if not self.insert_new(EarnedMedal, person_id=person_id, medal_id=medal_id):
+                return False
+            count = self.medal_count(person_id)
+            for limit, title in (*BADGES, (self.count(Medal), "💎 Полная коллекция")):
                 if count >= limit:
-                    self.run("INSERT OR IGNORE INTO badges VALUES(?,?)", uid, title)
-            self.run("INSERT INTO events(person,kind,detail) VALUES(?,'medal',?)", uid, str(mid))
+                    self.insert_new(Badge, person_id=person_id, title=title)
+            s.add(Event(person_id=person_id, kind="medal", detail=str(medal_id)))
         return True
+
+    def count(self, model: type[AdvancedDeclarativeBase], *where: Any) -> int:
+        with self.tx() as s:
+            return s.scalar(select(func.count()).select_from(model).where(*where)) or 0
 
     # Карта группы
 
     def group_names(self, step: int) -> list[str]:
-        rows = self.all(
-            "SELECT p.alias, j.title FROM people p LEFT JOIN jobs j ON j.person=p.id AND j.visible=1 WHERE p.step=?",
-            step,
-        )
-        rows.sort(key=lambda r: russian_key(r["alias"]))
+        visible = and_(Job.person_id == Person.id, Job.visible)
+        with self.tx() as s:
+            rows = s.execute(select(Person.alias, Job.title).outerjoin(Job, visible).where(Person.step == step)).all()
         with_jobs = step == self.course.employed
-        return [r["alias"] + (f" — {r['title']}" if with_jobs and r["title"] else "") for r in rows]
+        return [
+            alias + (f" — {title}" if with_jobs and title else "")
+            for alias, title in sorted(rows, key=lambda r: russian_key(r.alias))
+        ]
 
     def board(self) -> str:
         course = self.course

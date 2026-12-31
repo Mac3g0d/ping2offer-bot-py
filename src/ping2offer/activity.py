@@ -1,11 +1,13 @@
 """Экраны учебной активности: вопросы, XP, рейтинги, номинации, часовой пояс и рассылка."""
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from uuid import UUID
 
 from .awards import INTERVIEW_XP, NOMINATIONS
 from .clock import CITIES, calendar, month_title, previous_month, russian_zone, shift, zone_name
+from .models import Question
 from .quiz import BANK, BLITZ_SIZE, BLOCKED, DAILY_XP, SECTIONS, Blitz, Kind, Quiz, bonus, cycle_day
 from .telegram import TelegramError
 from .text import AWARDS_BUTTON, HOME, Keyboard, arrows, btn, chunks, clamp_page, russian_key, to_int
@@ -58,6 +60,14 @@ def result_links() -> Keyboard:
     ]
 
 
+@dataclass(frozen=True)
+class Viewer:
+    """Кому показать экран. У преподавателя обычно нет записи ученика."""
+
+    chat: int
+    id: UUID | None
+
+
 class Activity:
     def __init__(
         self,
@@ -74,130 +84,126 @@ class Activity:
         self.sleep = sleep
         self._ticking = False
         self._routes = {
-            "daily": lambda uid, x, y: self.present(uid, "day"),
-            "blitz": lambda uid, x, y: self.present(uid, "week"),
+            "daily": lambda who, x, y: self.present(who, "day"),
+            "blitz": lambda who, x, y: self.present(who, "week"),
             "answer": self.answer,
-            "stats": lambda uid, x, y: self.send(uid, XP_HELP, self._xp_keys()) if x == "xp" else self.stats(uid),
-            "errors": lambda uid, x, y: self.review(uid, to_int(x)),
-            "awards": lambda uid, x, y: self.personal_awards(uid, x, to_int(y)),
-            "zone": lambda uid, x, y: self.zone_menu(uid),
-            "offset": lambda uid, x, y: self.zone_menu(uid),
+            "stats": lambda who, x, y: self.send(who.chat, XP_HELP, self._xp_keys()) if x == "xp" else self.stats(who),
+            "errors": lambda who, x, y: self.review(who, to_int(x)),
+            "awards": lambda who, x, y: self.personal_awards(who, x, to_int(y)),
+            "zone": lambda who, x, y: self.zone_menu(who),
+            "offset": lambda who, x, y: self.zone_menu(who),
             "city": self._city,
-            "utc": lambda uid, x, y: self.change_zone(uid, f"{x}:00"),
-            "on": lambda uid, x, y: self.mute(uid, False),
-            "off": lambda uid, x, y: self.mute(uid, True),
+            "utc": lambda who, x, y: self.change_zone(who, f"{x}:00"),
+            "on": lambda who, x, y: self.mute(who, False),
+            "off": lambda who, x, y: self.mute(who, True),
         }
 
-    async def handle(self, uid: int, admin: bool, data: str) -> bool:
+    async def handle(self, who: Viewer, admin: bool, data: str) -> bool:
         """Обрабатывает нажатие. False, если действие не относится к активности."""
         op, x, y, *_ = [*data.split(":"), "", ""]
         if op == "leaders":
-            await self.leaders(uid, x or "month", to_int(y))
+            await self.leaders(who, x or "month", to_int(y))
         elif op == "honors":
-            await self.honors(uid, x)
+            await self.honors(who, x)
         elif admin and op == "preview":
-            return await self.preview(uid, to_int(x), to_int(y) or 0)
+            return await self.preview(who, to_int(x), to_int(y) or 0)
         elif not admin and op in self._routes:
-            await self._routes[op](uid, x, y)
+            await self._routes[op](who, x, y)
         else:
             return False
         return True
 
     # Вопросы
 
-    async def present(self, uid: int, kind: Kind, auto: bool = False) -> None:
-        rows = self.quiz.issue(uid, kind)
-        today = self.quiz.local(uid)
+    async def present(self, who: Viewer, kind: Kind, auto: bool = False) -> None:
+        rows = self.quiz.issue(who.id, kind)
+        today = self.quiz.local(who.id)
         daily = kind == "day"
         if not rows:
             if not auto:
-                await self.send(uid, "После смены пояса дождись начала следующего периода.", [ZONE_ROW, HOME])
+                await self.send(who.chat, "После смены пояса дождись начала следующего периода.", [ZONE_ROW, HOME])
             return
-        blitz = self.quiz.blitz(uid, today)
-        row = next((r for r in rows if r["answered"] is None), None)
+        blitz = self.quiz.blitz(who.id, today)
+        row = next((r for r in rows if r.answered is None), None)
         if not row:
             if auto:
                 return
             if daily:
-                return await self.result(uid, rows[0], again=True)
+                return await self.result(who, rows[0], again=True)
             text = f"{blitz_summary(blitz)}\nСледующий блиц откроется {shift(today.week, 7)}."
-            await self.send(uid, text, result_links())
+            await self.send(who.chat, text, result_links())
             return
-        q = json.loads(row["body"])
+        q = row.body
         if daily:
-            title = f"Вопрос дня · {row['section']} · {today.day}"
+            title = f"Вопрос дня · {row.section} · {today.day}"
             footer = "Одна попытка до полуночи · " + zone_name(today.zone)
         else:
-            title = f"⚡ Блиц · {row['slot'] + 1}/{BLITZ_SIZE} · до конца {shift(today.week, 6)}"
+            title = f"⚡ Блиц · {row.slot + 1}/{BLITZ_SIZE} · до конца {shift(today.week, 6)}"
             footer = "Одна попытка · 5 XP за верный ответ"
         options = [f"{letter}. {text}" for letter, text in zip(LETTERS, q["options"], strict=True)]
-        keys = [[btn(letter, f"answer:{row['token']}:{i}") for i, letter in enumerate(LETTERS)]]
+        keys = [[btn(letter, f"answer:{row.token}:{i}") for i, letter in enumerate(LETTERS)]]
         if daily:
             if not blitz.done:
                 keys.append([btn(f"⚡ Блиц недели · {blitz.n}/{BLITZ_SIZE}", "blitz")])
-            if auto or not self.quiz.prefs(uid).saved:
+            if auto or not self.quiz.saved_prefs(who.id):
                 keys.append(ZONE_ROW)
-        await self.send(uid, "\n".join([title, "", q["prompt"], "", *options, "", footer]), [*keys, HOME])
+        await self.send(who.chat, "\n".join([title, "", q["prompt"], "", *options, "", footer]), [*keys, HOME])
 
-    async def answer(self, uid: int, token: str, choice: str) -> None:
-        checked = self.quiz.check(uid, token, int(choice)) if choice in ("0", "1", "2") else None
+    async def answer(self, who: Viewer, token: str, choice: str) -> None:
+        checked = self.quiz.check(who.id, token, int(choice)) if choice in ("0", "1", "2") else None
         if not checked:
-            await self.send(uid, "Этот вопрос уже закрыт или принадлежит другому участнику.", [HOME])
+            await self.send(who.chat, "Этот вопрос уже закрыт или принадлежит другому участнику.", [HOME])
             return
         row, again = checked
-        await self.result(uid, row, again)
+        await self.result(who, row, again)
 
-    async def result(self, uid: int, row, again: bool) -> None:
-        blitz = self.quiz.blitz(uid, self.quiz.local(uid))
-        daily = row["kind"] == "day"
+    async def result(self, who: Viewer, row: Question, again: bool) -> None:
+        blitz = self.quiz.blitz(who.id, self.quiz.local(who.id))
+        daily = row.kind == "day"
         text: list[str] = []
         keys: Keyboard = []
         if again and daily:
             text += ["✅ Ответ за сегодня уже учтён.", ""]
         else:
-            q = json.loads(row["body"])
-            head = "Ответ уже учтён." if again else "✅ Верно!" if row["correct"] else "Ответ неверный."
-            text += [head, q["prompt"], "Твой ответ — " + q["options"][row["choice"]]]
-            if not row["correct"]:
+            q = row.body
+            head = "Ответ уже учтён." if again else "✅ Верно!" if row.correct else "Ответ неверный."
+            text += [head, q["prompt"], "Твой ответ — " + q["options"][row.choice]]
+            if not row.correct:
                 text.append("Верный ответ — " + q["options"][q["key"]])
             text += [q["note"], ""]
         if daily:
-            extra = bonus(row["streak"])
-            if row["correct"]:
-                text.append(f"+{row['xp']} XP" + (f" (10 + {extra} за серию)" if extra else ""))
+            extra = bonus(row.streak)
+            if row.correct:
+                text.append(f"+{row.xp} XP" + (f" (10 + {extra} за серию)" if extra else ""))
             else:
                 text.append("0 XP · Ответ засчитан в серию.")
-            text.append(f"🔥 Серия · {row['streak']} дн.   |   Цикл · {cycle_day(row['streak'])}/30")
+            text.append(f"🔥 Серия · {row.streak} дн.   |   Цикл · {cycle_day(row.streak)}/30")
             if not blitz.done:
                 keys.append([btn(f"⚡ Блиц недели · {blitz.n}/{BLITZ_SIZE}", "blitz")])
         else:
-            text += [f"За ответ · {row['xp']} XP", blitz_summary(blitz)]
+            text += [f"За ответ · {row.xp} XP", blitz_summary(blitz)]
             if not blitz.done:
                 keys.append([btn(f"Дальше · {blitz.n + 1}/{BLITZ_SIZE}", "blitz")])
-        await self.send(uid, "\n".join(text), [*keys, *result_links()])
+        await self.send(who.chat, "\n".join(text), [*keys, *result_links()])
 
-    async def review(self, uid: int, page: int | None) -> None:
+    async def review(self, who: Viewer, page: int | None) -> None:
         n = max(0, page or 0)
-        row = self.db.get(
-            "SELECT * FROM quiz WHERE person=? AND correct=0 ORDER BY answered DESC,rowid DESC LIMIT 1 OFFSET ?",
-            uid, n,
-        )  # fmt: skip
+        count, row = self.quiz.mistake(who.id, n)
         if not row:
-            await self.send(uid, "Ошибок пока нет. Здесь появятся вопросы с разбором.", [HOME])
+            await self.send(who.chat, "Ошибок пока нет. Здесь появятся вопросы с разбором.", [HOME])
             return
-        count = self.db.scalar("SELECT count(*) FROM quiz WHERE person=? AND correct=0", uid)
-        q = json.loads(row["body"])
+        q = row.body
         text = [
-            f"Разбор · {n + 1}/{count} · {row['answered']}",
+            f"Разбор · {n + 1}/{count} · {row.answered}",
             q["prompt"],
-            "Твой ответ — " + q["options"][row["choice"]],
+            "Твой ответ — " + q["options"][row.choice],
             "Верный ответ — " + q["options"][q["key"]],
             q["note"],
         ]
         keys = [*arrows(n, count, "errors:"), [btn("Моя активность", "stats")], HOME]
-        await self.send(uid, "\n\n".join(text), keys)
+        await self.send(who.chat, "\n\n".join(text), keys)
 
-    async def preview(self, uid: int, section: int | None, index: int) -> bool:
+    async def preview(self, who: Viewer, section: int | None, index: int) -> bool:
         """Банк вопросов для преподавателя."""
         if section is None or not 0 <= section < len(SECTIONS):
             keys = [
@@ -205,7 +211,7 @@ class Activity:
                 for i, s in enumerate(SECTIONS)
             ]
             text = "Банк вопросов · выбери раздел. Знакомство с вопросами не даёт XP."
-            await self.send(uid, text, [*keys, HOME])
+            await self.send(who.chat, text, [*keys, HOME])
             return True
         code = SECTIONS[section]
         rows = BANK[code]
@@ -221,37 +227,33 @@ class Activity:
             note,
         ]
         nav = arrows(index, len(rows), f"preview:{section}:", "Предыдущий", "Следующий")
-        await self.send(uid, "\n".join(text), [*nav, [btn("Все разделы", "preview")], HOME])
+        await self.send(who.chat, "\n".join(text), [*nav, [btn("Все разделы", "preview")], HOME])
         return True
 
     # Активность и XP
 
-    def summary(self, uid: int) -> list[str]:
-        today = self.quiz.local(uid)
-        points = self.quiz.points(uid, today)
+    def summary(self, who: Viewer) -> list[str]:
+        today = self.quiz.local(who.id)
+        points = self.awards.points(who.id, today.month)
         return [
             "",
-            f"🔥 Серия · {self.quiz.streak(uid, today)} дн.",
+            f"🔥 Серия · {self.quiz.streak(who.id, today)} дн.",
             f"XP за месяц · {points.monthly}   |   Всего · {points.total}",
         ]
 
-    async def stats(self, uid: int) -> None:
-        today = self.quiz.local(uid)
-        streak, points = self.quiz.streak(uid, today), self.quiz.points(uid, today)
-        last = self.quiz.last_daily(uid)
-        done = last is not None and last["period"] == today.day
-        total, good, best = self.db.get(
-            "SELECT count(*), coalesce(sum(correct),0), coalesce(max(streak),0) FROM quiz "
-            "WHERE person=? AND kind='day' AND answered IS NOT NULL",
-            uid,
-        )
+    async def stats(self, who: Viewer) -> None:
+        today = self.quiz.local(who.id)
+        streak, points = self.quiz.streak(who.id, today), self.awards.points(who.id, today.month)
+        last = self.quiz.last_daily(who.id)
+        done = last is not None and last.period == today.day
+        total, good, best = self.quiz.daily_totals(who.id)
         text = [
             "📊 Моя активность · " + zone_name(today.zone),
             "Сегодня · " + ("ответ принят" if done else "вопрос открыт"),
             f"Вопросы дня · {good} верных из {total}",
             f"🔥 Серия · {streak} дн.   |   Рекорд · {best}",
             f"Следующий верный ответ · {DAILY_XP + bonus(streak + 1)} XP (день цикла {cycle_day(streak + 1)})",
-            blitz_summary(self.quiz.blitz(uid, today)),
+            blitz_summary(self.quiz.blitz(who.id, today)),
             "",
             f"За месяц · {points.monthly} XP",
             f"За всё время · {points.total} XP",
@@ -262,7 +264,7 @@ class Activity:
             [btn("Как получить XP?", "stats:xp"), *ZONE_ROW],
             HOME,
         ]
-        await self.send(uid, "\n".join(text), keys)
+        await self.send(who.chat, "\n".join(text), keys)
 
     @staticmethod
     def _xp_keys() -> Keyboard:
@@ -275,30 +277,24 @@ class Activity:
 
     # Рейтинги и номинации
 
-    async def leaders(self, uid: int, mode: str, page: int | None) -> None:
-        month = self.quiz.local(uid).month
+    async def leaders(self, who: Viewer, mode: str, page: int | None) -> None:
+        month = self.quiz.local(who.id).month
         if mode == "prev":
             month = previous_month(month)
-        period = "" if mode == "all" else month
-        self.awards.settle()
-        scores = self.db.all(
-            "SELECT p.id, p.alias, sum(q.xp) AS xp FROM earned_xp q JOIN people p ON p.id=q.person "
-            "WHERE (?='' OR q.period=?) AND p.step>=0 GROUP BY p.id HAVING sum(q.xp)>0 "
-            "ORDER BY xp DESC, p.alias, p.id",
-            period, period,
-        )  # fmt: skip
+        period = None if mode == "all" else month
+        scores = self.awards.scores(period)
         # Равный результат делит одно место, следующее идёт подряд.
-        places = {xp: i for i, xp in enumerate(dict.fromkeys(s["xp"] for s in scores), 1)}
+        places = {xp: i for i, xp in enumerate(dict.fromkeys(s.xp for s in scores), 1)}
         text = ["🏆 " + (month_title(period) if period else "За всё время")]
-        if me := next((s for s in scores if s["id"] == uid), None):
-            text.append(f"Твоё место · {places[me['xp']]}   |   {me['xp']} XP")
+        if me := next((s for s in scores if s.person_id == who.id), None):
+            text.append(f"Твоё место · {places[me.xp]}   |   {me.xp} XP")
         text.append("")
         pages = chunks(scores, LEADERS_PAGE)
         current = clamp_page(page, len(pages))
         for s in pages[current] if pages else []:
-            place = places[s["xp"]]
+            place = places[s.xp]
             medal = "🥇🥈🥉"[place - 1] if place <= 3 else f"{place}."
-            text.append(f"{medal} {s['alias']} · {s['xp']} XP" + ("  ← ты" if s["id"] == uid else ""))
+            text.append(f"{medal} {s.alias} · {s.xp} XP" + ("  ← ты" if s.person_id == who.id else ""))
         if not scores:
             text.append("Пока нет набранных XP.")
         keys = [
@@ -308,20 +304,20 @@ class Activity:
             [btn("Номинации", "honors:" + ("prev" if mode == "prev" else "month"))],
             HOME,
         ]
-        await self.send(uid, "\n".join(text), keys)
+        await self.send(who.chat, "\n".join(text), keys)
 
-    async def honors(self, uid: int, mode: str) -> None:
+    async def honors(self, who: Viewer, mode: str) -> None:
         if mode == "rules":
-            return await self.honor_rules(uid)
+            return await self.honor_rules(who)
         prev = mode == "prev"
-        month = self.quiz.local(uid).month
+        month = self.quiz.local(who.id).month
         if prev:
             month = previous_month(month)
         other = btn("Текущий месяц", "honors:month") if prev else btn("Прошлый месяц", "honors:prev")
         keys = [[other], [btn("Условия номинаций", "honors:rules")], [btn("Рейтинги", "leaders")], HOME]
         if month < self.awards.start:
             text = f"Первый месяц в истории наград — {month_title(self.awards.start)}."
-            await self.send(uid, text, keys)
+            await self.send(who.chat, text, keys)
             return
         closed, winners = self.awards.results(month)
         status = (
@@ -333,7 +329,7 @@ class Activity:
                 text += ["", "Лидеры месяца"]
             people = sorted((w for w in winners if w.kind == kind), key=lambda w: russian_key(w.alias))
             shown = people[:6]
-            me = next((w for w in people if w.person == uid), None)
+            me = next((w for w in people if w.person_id == who.id), None)
             if me and me not in shown:
                 shown[5] = me
             names = ", ".join(w.alias for w in shown)
@@ -347,9 +343,9 @@ class Activity:
             "Чтобы поблагодарить ученика, ответь на его сообщение в группе командой "
             f"/thanks@{self.username}. Каждого можно поблагодарить раз в месяц.",
         ]
-        await self.send(uid, "\n".join(text), keys)
+        await self.send(who.chat, "\n".join(text), keys)
 
-    async def honor_rules(self, uid: int) -> None:
+    async def honor_rules(self, who: Viewer) -> None:
         text = ["🏅 Условия номинаций", "", "Достижения получают все, кто выполнил условие."]
         for kind, nomination in NOMINATIONS.items():
             if kind == "leader":
@@ -357,13 +353,13 @@ class Activity:
             text += ["", f"{nomination.title} · +{nomination.xp} XP", nomination.rule]
         text += ["", "Итоги подводим 1-го числа в 01:00 МСК. Бонусы идут только в общий рейтинг."]
         keys = [[btn("Номинации месяца", "honors:month")]]
-        if uid != self.db.int_val("owner"):
+        if who.chat != self.db.int_val("owner"):
             keys.append(AWARDS_ROW)
-        await self.send(uid, "\n".join(text), [*keys, HOME])
+        await self.send(who.chat, "\n".join(text), [*keys, HOME])
 
-    async def personal_awards(self, uid: int, section: str, page: int | None) -> None:
-        history = self.awards.history(uid)
-        total = sum(r["xp"] for r in history)
+    async def personal_awards(self, who: Viewer, section: str, page: int | None) -> None:
+        history = self.awards.history(who.id)
+        total = sum(r.xp for r in history)
         to_list = btn("🏅 Номинации", "awards:list")
         rules = [btn("Условия номинаций", "honors:rules")]
         if section == "list":
@@ -375,39 +371,39 @@ class Activity:
             text = [f"🏅 Мои номинации · {len(history)}   |   +{total} XP", "", hint]
             keys = []
             for kind, nomination in NOMINATIONS.items():
-                if n := sum(r["kind"] == kind for r in history):
+                if n := sum(r.kind == kind for r in history):
                     keys.append([btn(f"{nomination.title} ×{n}", f"awards:{kind}:0")])
             keys += [[btn("Номинации месяца", "honors:month")], rules, AWARDS_ROW, HOME]
         elif section in NOMINATIONS:
             nomination = NOMINATIONS[section]
-            items = [r for r in history if r["kind"] == section]
+            items = [r for r in history if r.kind == section]
             pages = chunks(items, HISTORY_PAGE)
             current = clamp_page(page, len(pages))
             text = [f"{nomination.title} ×{len(items)}", nomination.rule, ""]
-            text += [f"{month_title(r['month'])} · +{r['xp']} XP" for r in (pages[current] if pages else [])]
+            text += [f"{month_title(r.month)} · +{r.xp} XP" for r in (pages[current] if pages else [])]
             nav = arrows(current, len(pages), f"awards:{section}:", "Новее", "Раньше")
             keys = [*nav, [to_list], AWARDS_ROW, HOME]
         else:
-            medals = self.db.scalar("SELECT count(*) FROM earned WHERE person=?", uid)
-            n = self.db.scalar("SELECT coalesce(sum(n),0) FROM interviews WHERE person=?", uid)
-            month = self.quiz.local(uid).month
+            medals = self.db.medal_count(who.id)
+            n = self.awards.interviews_total(who.id)
+            month = self.quiz.local(who.id).month
             text = [
                 "Мои награды",
                 "",
                 f"🎖 Медалей · {medals}",
                 f"🏅 Номинаций · {len(history)}   |   +{total} XP",
                 f"💼 Собеседований · {n}   |   +{n * INTERVIEW_XP} XP",
-                f"За текущий месяц подтверждено · {self.awards.interviews(uid, month)}",
+                f"За текущий месяц подтверждено · {self.awards.interviews(who.id, month)}",
                 "",
                 "Бонусы входят только в общий рейтинг.",
             ]
-            keys = [[btn("🎖 Медали", f"shelf:{uid}:0"), to_list], rules, HOME]
-        await self.send(uid, "\n".join(text), keys)
+            keys = [[btn("🎖 Медали", f"shelf:{who.chat}:0"), to_list], rules, HOME]
+        await self.send(who.chat, "\n".join(text), keys)
 
     # Часовой пояс и рассылка
 
-    async def zone_menu(self, uid: int) -> None:
-        today, prefs = self.quiz.local(uid), self.quiz.prefs(uid)
+    async def zone_menu(self, who: Viewer) -> None:
+        today, prefs = self.quiz.local(who.id), self.quiz.prefs(who.id)
         active = next(h for _, zone, h in CITIES if zone == (prefs.pending or today.zone))
         keys = []
         for row in ((1, 0), (2, 3), (4,), (5,), (7, 8), (9, 10), (11,)):
@@ -424,29 +420,29 @@ class Activity:
             "Выбери часовой пояс России. Число рядом с городом — смещение от UTC.\n"
             "Вопрос дня приходит в 10:00 по местному времени."
         )
-        await self.send(uid, text, [*keys, [toggle], HOME])
+        await self.send(who.chat, text, [*keys, [toggle], HOME])
 
-    async def _city(self, uid: int, x: str, _: str) -> None:
+    async def _city(self, who: Viewer, x: str, _: str) -> None:
         i = to_int(x)
-        await self.change_zone(uid, CITIES[i][1] if i is not None and 0 <= i < len(CITIES) else None)
+        await self.change_zone(who, CITIES[i][1] if i is not None and 0 <= i < len(CITIES) else None)
 
-    async def change_zone(self, uid: int, raw: str | None) -> None:
+    async def change_zone(self, who: Viewer, raw: str | None) -> None:
         zone = russian_zone(raw)
         if not zone:
-            return await self.zone_menu(uid)
-        later = self.quiz.set_zone(uid, zone)
+            return await self.zone_menu(who)
+        later = self.quiz.set_zone(who.id, zone)
         text = (
             f"Выбран пояс {zone_name(zone)} · сейчас {calendar(self.quiz.now(), zone).time}. "
             + ("Изменение вступит в силу после полуночи по прежнему времени." if later else "Настройка сохранена.")
             + " Рассылка — в 10:00 по выбранному времени."
-            + (" Сейчас рассылка отключена." if self.quiz.prefs(uid).muted else "")
+            + (" Сейчас рассылка отключена." if self.quiz.prefs(who.id).muted else "")
         )
-        await self.send(uid, text, [ZONE_ROW, HOME])
+        await self.send(who.chat, text, [ZONE_ROW, HOME])
 
-    async def mute(self, uid: int, muted: bool) -> None:
-        self.quiz.set_muted(uid, muted)
+    async def mute(self, who: Viewer, muted: bool) -> None:
+        self.quiz.set_muted(who.id, muted)
         text = "Рассылка выключена. Вопросы доступны в профиле." if muted else "Рассылка включена."
-        await self.send(uid, text, [ZONE_ROW, HOME])
+        await self.send(who.chat, text, [ZONE_ROW, HOME])
 
     async def tick(self) -> None:
         """Подводит итоги месяца и рассылает вопросы тем, у кого наступило 10:00."""
@@ -455,17 +451,18 @@ class Activity:
         self._ticking = True
         try:
             self.awards.settle()
-            for row in self.db.all("SELECT id FROM people WHERE step>=0"):
-                if not self._due(row["id"]):
+            for person in sorted(self.db.people(), key=lambda p: p.telegram_id):
+                who = Viewer(person.telegram_id, person.id)
+                if not self._due(who.id):
                     continue
-                if not await self._deliver(row["id"]):
+                if not await self._deliver(who):
                     break
                 await self.sleep(0.11)  # общий лимит Telegram — 30 сообщений в секунду
         finally:
             self._ticking = False
 
-    def _due(self, uid: int) -> bool:
-        today, prefs = self.quiz.local(uid), self.quiz.prefs(uid)
+    def _due(self, person_id: UUID) -> bool:
+        today, prefs = self.quiz.local(person_id), self.quiz.prefs(person_id)
         if not SEND_FROM <= today.time < SEND_UNTIL or prefs.muted:
             return False
         if (prefs.last_send or "") >= today.day or prefs.attempt > self.quiz.now():
@@ -473,34 +470,32 @@ class Activity:
         started = calendar(self.db.int_val("quiz_started"), today.zone)
         if started.day == today.day and started.time > SEND_FROM:
             return False
-        # Пока шла рассылка, ученика могли удалить.
-        if not self.db.get("SELECT 1 FROM people WHERE id=? AND step>=0", uid):
-            return False
-        self.quiz.ensure_prefs(uid)
-        last = self.quiz.last_daily(uid)
-        if last and last["period"] >= today.day:
-            self._sent(uid, today.day)
+        last = self.quiz.last_daily(person_id)
+        if last and last.period >= today.day:
+            self._sent(person_id, today.day)
             return False
         return True
 
-    def _sent(self, uid: int, day: str) -> None:
-        self.db.run("UPDATE prefs SET last_send=?,attempt=0,tries=0 WHERE person=?", day, uid)
+    def _sent(self, person_id: UUID, day: str) -> None:
+        self.quiz.update_prefs(person_id, last_send=day, attempt=0, tries=0)
 
-    async def _deliver(self, uid: int) -> bool:
+    async def _deliver(self, who: Viewer) -> bool:
         """Отправляет вопрос. False, если Telegram попросил всех подождать."""
-        day = self.quiz.local(uid).day
+        day = self.quiz.local(who.id).day
         try:
-            await self.present(uid, "day", auto=True)
+            await self.present(who, "day", auto=True)
         except TelegramError as e:
-            tries = self.quiz.prefs(uid).tries
-            wait = e.retry_after or min(3600, 60 * 2 ** min(6, tries))
-            self.db.run(
-                "UPDATE prefs SET attempt=?,tries=tries+1,muted=max(muted,?) WHERE person=?",
-                self.quiz.now() + wait * 1000, BLOCKED if e.status == 403 else 0, uid,
-            )  # fmt: skip
+            prefs = self.quiz.prefs(who.id)  # за время отправки ученик мог сам отключить рассылку
+            wait = e.retry_after or min(3600, 60 * 2 ** min(6, prefs.tries))
+            self.quiz.update_prefs(
+                who.id,
+                attempt=self.quiz.now() + wait * 1000,
+                tries=prefs.tries + 1,
+                muted=BLOCKED if e.status == 403 else prefs.muted,
+            )
             if e.retry_after:
                 await self.sleep(e.retry_after)
                 return False
         else:
-            self._sent(uid, day)
+            self._sent(who.id, day)
         return True

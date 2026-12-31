@@ -53,8 +53,8 @@ class Bot:
         uid, chat = user["id"], message["chat"]
         if command == "thanks" and chat["id"] == self.db.int_val("group") and not message.get("sender_chat"):
             person = self.db.person(uid)
-            if person and person["step"] >= 0:
-                if self.core.quiz.thanks(uid, message):
+            if person and person.step >= 0:
+                if self.core.quiz.thanks(person, message):
                     text = "🤝 Спасибо учтено в номинации «Вклад в сообщество»."
                 else:
                     text = (
@@ -70,14 +70,16 @@ class Bot:
         text = "" if callback else (message.get("text") or "").strip()
         if not owner:
             return await self._pair(uid, text)
-        self.core.quiz.unblock(uid)
+        person = self.db.person(uid)
+        if person:
+            self.core.quiz.unblock(person.id)
         flow = self.core.flows.get(uid)
         if callback or text.startswith("/"):
             self.core.flows.pop(uid, None)
         if flow and flow.expires <= self.core.now():
             flow = None
         op, *args = ((callback or {}).get("data") or "").split(":")
-        request = Request(user, self.db.person(uid), flow, text, op, tuple(args))
+        request = Request(user, person, flow, text, op, tuple(args))
         menu = self.teacher if uid == owner else self.student
         await (menu.on_button(request) if callback else menu.on_text(request))
 

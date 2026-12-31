@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
+from uuid import UUID
 
 type Button = dict[str, str]
 type Keyboard = list[list[Button]]
@@ -34,6 +35,13 @@ def tg_len(s: str) -> int:
 def to_int(s: str | None) -> int | None:
     """Число из callback_data. Клиент может прислать что угодно."""
     return int(s) if s and re.fullmatch(r"-?[0-9]{1,18}", s) else None
+
+
+def to_uuid(s: str | None) -> UUID | None:
+    try:
+        return UUID(s) if s else None
+    except ValueError:
+        return None
 
 
 def russian_key(s: str) -> tuple:
