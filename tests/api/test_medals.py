@@ -41,8 +41,7 @@ async def test_new_medal_form(chat):
     assert [m.title for m, _ in chat.db.collection(None) if m.topic == "DNS"] == ["Мастер имён"]
 
 
-async def test_old_medal_buttons_are_stale(chat):
-    """В сообщениях прежней версии медали обозначены номерами."""
+async def test_unknown_medal_buttons_are_stale(chat):
     for uid, data in ((ILYA, "item:1:1"), (ILYA, "share:1"), (ILYA, "post:1:-100"), (TEACHER, "grant:1:1")):
         await chat.tap(uid, data)
         assert "устарело" in chat.text

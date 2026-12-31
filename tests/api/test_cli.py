@@ -31,11 +31,9 @@ def test_backup_command_creates_private_file(workdir, capsys):
     assert path.stat().st_mode & 0o077 == 0
 
 
-def test_first_command_upgrades_legacy_database(legacy_file):
-    db = open_database(Settings())
-    assert db.count(Person) == 3
-    db.close()
-    [copy] = legacy_file.parent.glob("backup-*-before-*.sqlite")
-    assert copy.stat().st_mode & 0o077 == 0
+def test_first_start_creates_database_without_backup(workdir):
     open_database(Settings()).close()
-    assert len(list(legacy_file.parent.glob("backup-*"))) == 1, "повторный запуск ничего не переносит"
+    db = open_database(Settings())
+    assert db.count(Person) == 0
+    db.close()
+    assert [p.name for p in (workdir / "data").iterdir()] == ["course.sqlite"]
