@@ -69,9 +69,13 @@ async def run_background(*, delivery: DailyDelivery, publisher: BoardPublisher) 
     while True:
         try:
             await delivery.run()
-            if loop.time() >= retry_at and not await publisher.try_sync():
-                retry_at = loop.time() + BOARD_RETRY_SECONDS
-                log.warning("board not updated", retry_seconds=BOARD_RETRY_SECONDS)
+            if loop.time() >= retry_at:
+                try:
+                    await publisher.sync()
+                except TELEGRAM_ERRORS as e:
+                    pause = max(BOARD_RETRY_SECONDS, getattr(e, "retry_after", 0))
+                    retry_at = loop.time() + pause
+                    log.warning("board not updated", retry_seconds=pause)
         except TELEGRAM_ERRORS as e:
             log.warning("background telegram request failed", error_type=type(e).__name__)
         except Exception:

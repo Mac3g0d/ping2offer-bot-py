@@ -28,6 +28,7 @@ from tests.consts import (
     TEACHER,
     THANKS,
     TIMUR,
+    TOPIC,
 )
 from tests.fixtures.database import FakeClock
 from tests.fixtures.telegram import Click, Press, Sent
@@ -175,17 +176,8 @@ async def test_change_during_update_is_not_lost(
 async def test_detach_during_publication_is_refused(
     bot_env: BotTestEnvironment,
     press: Press,
-    publisher: BoardPublisher,
-    sessions: Sessions,
-    slow_reply: asyncio.Event,
+    publication: asyncio.Task[None],
 ) -> None:
-    async with sessions.begin() as session:
-        settings = SettingService(session=session)
-        await settings.put(key=SettingKey.POST, value="")
-        await settings.mark_board_dirty()
-    publication = asyncio.create_task(publisher.sync())
-    await slow_reply.wait()
-
     await press(TEACHER, f"unlink:{GROUP}:")
 
     await publication
@@ -199,6 +191,18 @@ async def test_supergroup_gets_new_board(teacher: UserActor, sent: Sent, session
     assert "супергруппу" in sent(TEACHER)[-1], "преподаватель не уведомлён"
     async with sessions.begin() as session:
         assert await SettingService(session=session).number(SettingKey.GROUP) == SUPERGROUP, "группа не обновлена"
+
+
+async def test_supergroup_replaces_group_being_published(
+    teacher: UserActor,
+    sessions: Sessions,
+    publication: asyncio.Task[None],
+) -> None:
+    await teacher.in_(GROUP).send(fields={"migrate_to_chat_id": SUPERGROUP})
+
+    await publication
+    async with sessions.begin() as session:
+        assert await SettingService(session=session).number(SettingKey.GROUP) == SUPERGROUP, "публикация вернула прежнюю группу"
 
 
 async def test_failed_supergroup_board_is_sent_later(
@@ -264,6 +268,17 @@ async def test_thanks_from_channel_are_ignored(bot_env: BotTestEnvironment, stud
     bot_env.assert_unhandled()
     async with sessions.begin() as session:
         assert await ThanksService(session=session).count() == 0, "засчитано спасибо от имени канала"
+
+
+@pytest.mark.usefixtures("ilya", "timur")
+async def test_thanks_without_reply_in_topic_are_ignored(bot_env: BotTestEnvironment, student: UserActor, sessions: Sessions) -> None:
+    await bot_env.user(TIMUR).in_(GROUP).send(fields={"forum_topic_created": TOPIC}, deliver=False)
+    created = bot_env.chat(GROUP).messages[-1]
+
+    await student.in_(GROUP).send(THANKS, reply_to=created)
+
+    async with sessions.begin() as session:
+        assert await ThanksService(session=session).count() == 0, "засчитано спасибо создателю темы"
 
 
 @pytest.mark.usefixtures("ilya", "timur")

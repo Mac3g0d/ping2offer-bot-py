@@ -7,7 +7,7 @@ import pytest
 
 from aiogram import Bot
 from aiogram.exceptions import AiogramError, TelegramNetworkError
-from aiogram.methods import GetMe, GetUpdates, GetWebhookInfo, SendMessage
+from aiogram.methods import EditMessageText, GetMe, GetUpdates, GetWebhookInfo, SendMessage
 from aiogram.test import BotTestEnvironment, UserActor
 from aiogram.types import Message, Update
 
@@ -174,3 +174,26 @@ async def test_background_survives_failures(
     background.cancel()
     await asyncio.gather(background, return_exceptions=True)
     assert len(sent(ILYA)) == 1, "рассылка не восстановилась"
+
+
+async def test_board_waits_as_long_as_telegram_asks(
+    bot_env: BotTestEnvironment,
+    publisher: BoardPublisher,
+    delivery: DailyDelivery,
+    sessions: Sessions,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tick = AsyncMock()
+    monkeypatch.setattr(delivery, "run", tick)
+    monkeypatch.setattr("app.TICK_SECONDS", 0)
+    monkeypatch.setattr("app.BOARD_RETRY_SECONDS", 0)
+    bot_env.on(EditMessageText).raises(RATE_LIMIT)
+    async with sessions.begin() as session:
+        await SettingService(session=session).mark_board_dirty()
+
+    background = asyncio.create_task(run_background(delivery=delivery, publisher=publisher))
+
+    await bot_env.wait_for(lambda: bool(tick.await_args_list[2:]))
+    background.cancel()
+    await asyncio.gather(background, return_exceptions=True)
+    assert bot_env.calls.count(EditMessageText) == 1, "бот повторил запрос раньше срока"

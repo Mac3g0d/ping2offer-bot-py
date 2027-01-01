@@ -1,3 +1,5 @@
+import asyncio
+import errno
 import sqlite3
 
 from contextlib import closing
@@ -27,7 +29,7 @@ async def alembic_engine(tmp_path: Path) -> AsyncEngine:
 
 @pytest.fixture
 def outdated_path(tmp_path: Path) -> Path:
-    """Непустая база, к которой ещё не применены миграции."""
+    """Непустая база без версии схемы."""
     path = tmp_path / "course.sqlite"
     with closing(sqlite3.connect(path)) as connection:
         connection.execute("CREATE TABLE old_data(value TEXT)")
@@ -43,6 +45,23 @@ def conflicting_path(outdated_path: Path) -> Path:
         connection.execute("CREATE TABLE person(id)")
         connection.commit()
     return outdated_path
+
+
+@pytest.fixture
+def old_revision(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Непустая база считается созданной этим ботом: прежней ревизии в проекте пока нет."""
+    monkeypatch.setattr("core.db.migrate._inspect", lambda _: ("0000", True))
+
+
+@pytest.fixture
+def full_disk(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Место кончилось, когда файл копии уже создан."""
+
+    async def copy(*, source: Path, target: Path) -> None:  # noqa: ARG001
+        await asyncio.to_thread(target.touch)
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr("core.db.migrate.copy_database", copy)
 
 
 @pytest.fixture

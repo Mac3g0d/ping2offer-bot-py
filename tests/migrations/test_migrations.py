@@ -28,6 +28,7 @@ __all__ = [
 ]
 
 
+@pytest.mark.usefixtures("old_revision")
 async def test_outdated_database_is_copied_before_upgrade(outdated_path: Path) -> None:
     engine = build_engine(outdated_path)
 
@@ -41,16 +42,41 @@ async def test_outdated_database_is_copied_before_upgrade(outdated_path: Path) -
     assert copy.stat().st_mode & 0o077 == 0, "копию могут прочитать другие пользователи"
 
 
-async def test_current_database_is_not_copied(outdated_path: Path) -> None:
-    engine = build_engine(outdated_path)
-    await upgrade_database(engine=engine, path=outdated_path)
+async def test_current_database_is_not_copied(tmp_path: Path) -> None:
+    path = tmp_path / "course.sqlite"
+    engine = build_engine(path)
+    await upgrade_database(engine=engine, path=path)
 
-    await upgrade_database(engine=engine, path=outdated_path)
+    await upgrade_database(engine=engine, path=path)
 
     await engine.dispose()
-    assert len(list(outdated_path.parent.glob("backup-*"))) == 1, "лишняя копия при обычном запуске"
+    assert not list(tmp_path.glob("backup-*")), "лишняя копия при обычном запуске"
 
 
+async def test_database_of_previous_bot_is_refused(outdated_path: Path) -> None:
+    engine = build_engine(outdated_path)
+
+    with pytest.raises(ConfigError, match="прежний бот"):
+        await upgrade_database(engine=engine, path=outdated_path)
+
+    await engine.dispose()
+    with closing(sqlite3.connect(outdated_path)) as connection:
+        tables = connection.execute("SELECT name FROM sqlite_master").fetchall()
+    assert tables == [("old_data",)], "чужая база изменена"
+
+
+@pytest.mark.usefixtures("old_revision", "full_disk")
+async def test_failed_copy_is_removed(outdated_path: Path) -> None:
+    engine = build_engine(outdated_path)
+
+    with pytest.raises(OSError, match="No space left"):
+        await upgrade_database(engine=engine, path=outdated_path)
+
+    await engine.dispose()
+    assert not list(outdated_path.parent.glob("backup-*")), "осталась негодная копия"
+
+
+@pytest.mark.usefixtures("old_revision")
 async def test_failed_upgrade_changes_nothing(conflicting_path: Path) -> None:
     with closing(sqlite3.connect(conflicting_path)) as connection:
         before = list(connection.iterdump())
