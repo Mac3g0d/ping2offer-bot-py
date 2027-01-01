@@ -8,6 +8,14 @@ uv = "0.14"
 description = "Установить зависимости"
 run = "uv sync --locked"
 
+[tasks."docker:up"]
+description = "Собрать и запустить бота в Docker, так он работает на сервере"
+run = "docker compose up -d --build"
+
+[tasks."docker:pair"]
+description = "Код привязки преподавателя для бота в Docker"
+run = "docker compose exec bot .venv/bin/python src/cli.py pair"
+
 [tasks.start]
 description = "Запустить бота локально для разработки"
 run = "uv run python src/cli.py run"

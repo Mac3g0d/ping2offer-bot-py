@@ -5,7 +5,7 @@ setup:
 	mise run install
 
 up:
-	docker compose up -d --build
+	mise run docker:up
 
 lint:
 	mise run lint

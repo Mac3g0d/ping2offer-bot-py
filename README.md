@@ -10,18 +10,21 @@ Telegram-бот одной учебной группы с одним препо�
 
 ## Требования
 
-- Запуск: Docker с Compose v2, доступ к Docker Hub и api.telegram.org
-- Разработка: [mise](https://mise.jdx.dev), он поставит Python 3.14 и uv
+- [mise](https://mise.jdx.dev/getting-started.html): через него идут все команды проекта, он же ставит Python 3.14 и uv
+- Docker с Compose v2, доступ к Docker Hub и api.telegram.org
 - Отдельный бот из [@BotFather](https://t.me/BotFather) с разрешением на добавление в группы
 
 ## Запуск
 
+Сначала установи [mise](https://mise.jdx.dev/getting-started.html), без него команды ниже не сработают.
+
 ```bash
 git clone https://github.com/Mac3g0d/ping2offer-bot-py.git ping2offer
 cd ping2offer
+mise trust && mise install          # разрешить mise.toml, поставить Python и uv
 (umask 077; cp .env.example .env)   # впиши токен в TOKEN
-docker compose up -d --build
-docker compose exec bot .venv/bin/python src/cli.py pair
+mise run docker:up
+mise run docker:pair
 ```
 
 Последняя команда покажет код привязки преподавателя. Дальше — [руководство](docs/guide.md).
@@ -38,10 +41,11 @@ docker compose exec bot .venv/bin/python src/cli.py pair
 
 ## Команды
 
-Для разработки, на сервере mise не нужен:
+Полный список покажет `mise tasks`.
 
 | Команда | Что делает |
 |---|---|
+| `mise run docker:up`, `mise run docker:pair` | Собрать и запустить бота в Docker, код привязки |
 | `mise install`, `mise run install` | Python, uv и зависимости |
 | `mise run start`, `mise run pair` | Локальный бот с отдельным тестовым токеном и код привязки |
 | `mise run ci` | Линтер, типы и тесты, как в CI |

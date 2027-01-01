@@ -6,6 +6,7 @@ Telegram-бот одной учебной группы: Python 3.14, aiogram 3, 
 
 ```bash
 mise install && mise run install    # Python, uv и зависимости
+mise run docker:up                  # собрать и запустить бота в Docker
 mise run ci                         # линтер, типы и тесты, запускай перед каждым коммитом
 mise run format                     # исправить форматирование
 mise run test -- -k blitz           # часть тестов
