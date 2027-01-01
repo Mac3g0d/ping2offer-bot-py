@@ -1,20 +1,24 @@
 import pytest
 
-from ping2offer.clock import calendar, migrate_zone, next_month, previous_month, russian_zone
-from tests.constants import MONDAY, ms
+from common.clock import calendar, next_month, previous_month, russian_zone
+from tests.consts import MONDAY, ms
 
 
-def test_calendar_uses_local_day_and_monday():
-    sunday = ms("2027-01-03T17:00:00Z")
-    assert calendar(sunday).week == "2026-12-28"
-    assert calendar(sunday, "Asia/Yakutsk").week == "2027-01-04"
-    assert calendar(MONDAY).time == "10:00"
+@pytest.mark.parametrize(("zone", "week"), [("Europe/Moscow", "2026-12-28"), ("Asia/Yakutsk", "2027-01-04")])
+def test_week_depends_on_local_day(zone: str, week: str) -> None:
+    sunday_evening = ms("2027-01-03T17:00:00Z")
+
+    assert calendar(ms=sunday_evening, zone=zone).week == week, "неделя посчитана не по местному времени"
 
 
-def test_month_arithmetic():
-    assert (previous_month("2027-01"), next_month("2026-12"), next_month("2027-01")) == (
-        "2026-12", "2027-01", "2027-02",
-    )  # fmt: skip
+def test_calendar_uses_moscow_by_default() -> None:
+    assert calendar(ms=MONDAY).time == "10:00", "неверное местное время"
+
+
+@pytest.mark.parametrize(("month", "following"), [("2026-12", "2027-01"), ("2027-01", "2027-02")])
+def test_months_are_adjacent(month: str, following: str) -> None:
+    assert next_month(month) == following, "неверный следующий месяц"
+    assert previous_month(following) == month, "неверный предыдущий месяц"
 
 
 @pytest.mark.parametrize(
@@ -30,12 +34,5 @@ def test_month_arithmetic():
         (None, None),
     ],
 )
-def test_only_russian_zones(raw, zone):
-    assert russian_zone(raw) == zone
-
-
-def test_legacy_zones_keep_offset_or_become_moscow():
-    assert migrate_zone("Asia/Dubai", MONDAY) == "Europe/Samara"
-    assert migrate_zone("America/New_York", MONDAY) == "Europe/Moscow"
-    assert migrate_zone("Asia/Kolkata", MONDAY) == "Europe/Moscow"
-    assert migrate_zone("Нет/Такого", MONDAY) == "Europe/Moscow"
+def test_only_russian_zones_are_accepted(raw: str | None, zone: str | None) -> None:
+    assert russian_zone(raw) == zone, "неверный разбор пояса"

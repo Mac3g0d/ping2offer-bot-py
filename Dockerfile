@@ -1,20 +1,10 @@
-FROM ghcr.io/astral-sh/uv:0.14 AS uv
-
-FROM python:3.13-slim-bookworm AS build
-COPY --from=uv /uv /bin/uv
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
+FROM python:3.14-slim-bookworm
+COPY --from=ghcr.io/astral-sh/uv:0.14 /uv /bin/uv
 WORKDIR /app
-COPY pyproject.toml uv.lock README.md LICENSE ./
-RUN uv sync --locked --no-dev --no-install-project
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-cache --compile-bytecode
+COPY migrations/ ./migrations/
 COPY src/ ./src/
-RUN uv sync --locked --no-dev --no-editable
-# setup.sh работает с umask 077, а контейнер запускается под UID владельца data
-RUN chmod -R a+rX .venv
-
-FROM python:3.13-slim-bookworm
-WORKDIR /app
-ENV PATH="/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-COPY --from=build /app/.venv ./.venv
-COPY --chmod=644 course.json ./
-USER 1000
-CMD ["ping2offer", "run"]
+RUN chmod -R a+rX pyproject.toml migrations src && install -d -o nobody -g nogroup -m 700 data
+USER nobody
+CMD [".venv/bin/python", "src/cli.py", "run"]

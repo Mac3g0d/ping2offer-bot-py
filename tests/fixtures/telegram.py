@@ -1,100 +1,194 @@
-from collections.abc import Callable
+import asyncio
+
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
 
 import pytest
 
-from ping2offer.bot import Bot
-from ping2offer.db import Database
-from ping2offer.telegram import TelegramError
-from tests.constants import TEACHER
-from tests.factories import CallbackFactory, MessageFactory, UpdateFactory, UserFactory
-from tests.fixtures.database import Clock
+from aiogram import Bot, Dispatcher
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.client.session.middlewares.base import NextRequestMiddlewareType
+from aiogram.client.telegram import TelegramAPIServer
+from aiogram.methods import EditMessageText, SendMessage, TelegramMethod
+from aiogram.test import Blueprint, BotTestEnvironment, UserActor
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+
+from app import dispatcher
+from common.text import tg_len
+from modules.course.board import BoardPublisher
+from modules.course.delivery import DailyDelivery
+from modules.course.telegram import Sessions
+from tests.consts import (
+    BOARD_POST,
+    BOT_USERNAME,
+    CALLBACK_LIMIT,
+    GROUP,
+    ILYA,
+    MESSAGE_LIMIT,
+    NEWCOMER,
+    OTHER_GROUP,
+    STRANGER,
+    SUPERGROUP,
+    TEACHER,
+    TIMUR,
+    TOKEN,
+)
+from tests.fixtures.database import FakeClock
 
 
-async def no_sleep(_: float) -> None: ...
+type Press = Callable[[int, str], Awaitable[None]]
+type Click = Callable[..., Awaitable[str]]
+type Sent = Callable[[int], list[str]]
 
 
-class Chat:
-    """Поддельный Telegram: записывает вызовы API, отправляет сообщения и нажимает кнопки."""
-
-    def __init__(self, db: Database, clock: Clock):
-        self.db = db
-        self.clock = clock
-        self.calls: list[dict] = []
-        self.users: dict[int, dict] = {}
-        self.fail: Callable[[str, dict], TelegramError | None] = lambda method, payload: None
-        self.restart()
-
-    def restart(self) -> None:
-        self.bot = Bot(self.db, self.api, "CourseBot", self.clock)
-        self.bot.core.activity.sleep = no_sleep
-
-    async def api(self, method: str, payload: dict) -> dict:
-        # Ограничения Bot API проверяются в каждом тесте.
-        assert len(payload.get("text", "").encode("utf-16-le")) // 2 <= 4096
-        for row in payload.get("reply_markup", {}).get("inline_keyboard", []):
+async def check_limits(make_request: NextRequestMiddlewareType[Any], bot: Bot, method: TelegramMethod[Any]) -> Any:
+    """Ограничения Bot API, которые aiogram.test не проверяет."""
+    if isinstance(method, SendMessage | EditMessageText):
+        assert 0 < tg_len(method.text or "") <= MESSAGE_LIMIT, "Telegram не примет текст такой длины"
+        markup = method.reply_markup
+        for row in markup.inline_keyboard if isinstance(markup, InlineKeyboardMarkup) else []:
+            assert row, "пустой ряд кнопок"
             for button in row:
-                assert len(button.get("callback_data", "").encode()) <= 64
-        self.calls.append({"method": method, **payload})
-        if error := self.fail(method, payload):
-            raise error
-        return {"message_id": len(self.calls)}
+                assert button.text.strip(), "кнопка без текста"
+                size = len((button.callback_data or button.url or "").encode())
+                assert 0 < size <= CALLBACK_LIMIT, f"callback_data {button.callback_data}"
+    return await make_request(bot, method)
 
-    @property
-    def text(self) -> str:
-        return self.calls[-1]["text"]
 
-    def sent(self, uid: int) -> list[str]:
-        return [c["text"] for c in self.calls if c["method"] == "sendMessage" and c["chat_id"] == uid]
+@pytest.fixture(scope="session")
+def bot_blueprint() -> Blueprint:
+    blueprint = Blueprint(token=TOKEN, bot_username=BOT_USERNAME)
+    users = [blueprint.add_user("Илья", id=uid) for uid in (TEACHER, ILYA, TIMUR, NEWCOMER, STRANGER, STRANGER + 1)]
+    for user in users:
+        blueprint.add_private_chat(user)
+    members = dict.fromkeys(users, "member")
+    group = blueprint.add_supergroup("Сети", id=GROUP, members=members)
+    blueprint.add_topic(group, "Карта")
+    for chat_id in (SUPERGROUP, OTHER_GROUP):
+        blueprint.add_supergroup("Сети", id=chat_id, members=members)
+    return blueprint
 
-    def buttons(self) -> list[dict]:
-        keyboard = self.calls[-1].get("reply_markup", {}).get("inline_keyboard", [])
-        return [button for row in keyboard for button in row]
 
-    def button(self, label: str) -> str:
-        found = [b["callback_data"] for b in self.buttons() if label in b["text"]]
-        assert found, f"Нет кнопки «{label}» среди {[b['text'] for b in self.buttons()]}"
-        return found[0]
+@pytest.fixture
+def bot_dispatcher() -> Dispatcher:
+    return dispatcher
 
-    async def say(self, uid: int, text: str, chat: int | None = None, **extra) -> None:
-        extra["from"] = UserFactory.build(id=uid, **self.users.get(uid, {}))
-        if chat is None:
-            message = MessageFactory.private(uid, text, **extra)
-        else:
-            message = MessageFactory.group(uid, chat, text, **extra)
-        await self.bot.handle(UpdateFactory.build(message=message))
 
-    async def tap(self, uid: int, data: str) -> None:
-        callback = CallbackFactory.press(uid, data, **self.users.get(uid, {}))
-        await self.bot.handle(UpdateFactory.build(callback_query=callback))
+@pytest.fixture
+def bot_env_assert_updates_handled() -> bool:
+    """Тест падает, если обработчик завершился ошибкой. Ожидаемый сбой отмечает bot_env.assert_unhandled()."""
+    return True
 
-    async def click(self, uid: int, *labels: str) -> None:
+
+@pytest.fixture
+async def bot_env(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> BotTestEnvironment:
+    """Бот с преподавателем и группой, в которой уже есть карта."""
+    bot_env.session.middleware(check_limits)
+    bot_env.dispatcher.workflow_data.update(
+        sessions=sessions,
+        clock=clock,
+        publisher=BoardPublisher(bot=bot_env.bot, sessions=sessions),
+    )
+    group = bot_env.chat(GROUP)
+    group.last_message_id = BOARD_POST
+    group.add_message(
+        Message(
+            message_id=BOARD_POST,
+            date=bot_env.now,
+            chat=group.as_chat(),
+            from_user=bot_env.world.bot_user.as_user(),
+            text="Карта",
+        ),
+    )
+    return bot_env
+
+
+@pytest.fixture
+def publisher(bot_env: BotTestEnvironment) -> BoardPublisher:
+    return bot_env.dispatcher.workflow_data["publisher"]
+
+
+@pytest.fixture
+def teacher(bot_env: BotTestEnvironment) -> UserActor:
+    return bot_env.user(TEACHER)
+
+
+@pytest.fixture
+def student(bot_env: BotTestEnvironment) -> UserActor:
+    return bot_env.user(ILYA)
+
+
+@pytest.fixture
+def press(bot_env: BotTestEnvironment) -> Press:
+    """Нажимает кнопку с любыми данными, как из давнего сообщения: она могла устареть или быть подделана."""
+
+    async def execute(uid: int, data: str) -> None:
+        actor = bot_env.user(uid)
+        message = actor.chat.add_message(
+            Message(
+                message_id=actor.chat.allocate_message_id(),
+                date=bot_env.now,
+                chat=actor.chat.as_chat(),
+                from_user=bot_env.world.bot_user.as_user(),
+                text="Давнее сообщение",
+                reply_markup=InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text="Кнопка", callback_data=data)]]),
+            ),
+        )
+        await actor.click(data, message=message)
+
+    return execute
+
+
+@pytest.fixture
+def click(bot_env: BotTestEnvironment) -> Click:
+    """Нажимает кнопки по тексту, каждую — в последнем сообщении чата. Возвращает данные последней для повторного нажатия."""
+
+    async def execute(uid: int, *labels: str) -> str:
+        actor, data = bot_env.user(uid), ""
         for label in labels:
-            await self.tap(uid, self.button(label))
+            message = actor.chat.messages[-1]
+            buttons = [button for row in message.reply_markup.inline_keyboard for button in row] if message.reply_markup else []
+            found = [button for button in buttons if label in button.text]
+            assert found, f"нет кнопки «{label}» среди {[button.text for button in buttons]}"
+            data = found[0].callback_data or ""
+            await actor.click(data, message=message)
+        return data
+
+    return execute
 
 
 @pytest.fixture
-def chat(db: Database, clock: Clock) -> Chat:
-    """Бот с группой и учениками."""
-    return Chat(db, clock)
+def sent(bot_env: BotTestEnvironment) -> Sent:
+    """Тексты новых сообщений бота в чат, включая недоставленные."""
+
+    def texts(chat_id: int) -> list[str]:
+        return [call.text for call in bot_env.calls.all(SendMessage) if call.chat_id == chat_id]
+
+    return texts
 
 
 @pytest.fixture
-def fresh(empty_db: Database, clock: Clock) -> Chat:
-    """Бот сразу после установки."""
-    return Chat(empty_db, clock)
+async def broken_bot(reply: bytes) -> AsyncIterator[Bot]:
+    """Настоящий HTTP-клиент aiogram и сервер, который отвечает неправильно.
+
+    Закрывается сам клиент aiohttp: AiohttpSession.close() после этого ждёт ещё 250 мс ради SSL, которого здесь нет.
+    """
+
+    async def answer(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(reply)
+        await writer.drain()
+        writer.close()
+
+    async with await asyncio.start_server(answer, "127.0.0.1", 0) as listener:
+        port = listener.sockets[0].getsockname()[1]
+        session = AiohttpSession(api=TelegramAPIServer.from_base(f"http://127.0.0.1:{port}"))
+        yield Bot(TOKEN, session=session)
+        await (await session.create_session()).close()
 
 
 @pytest.fixture
-def paired(fresh: Chat) -> Chat:
-    """Преподаватель привязан, группы и учеников ещё нет."""
-    fresh.db.set("owner", TEACHER)
-    return fresh
+def delivery(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> DailyDelivery:
+    async def no_sleep(_: float) -> None: ...
 
-
-@pytest.fixture
-async def graduate(chat: Chat, alumnus) -> Chat:
-    """Преподаватель указал трудоустроенному Илье должность."""
-    await chat.tap(TEACHER, f"job:{alumnus.telegram_id}")
-    await chat.say(TEACHER, "Network Engineer")
-    await chat.click(TEACHER, "Сохранить должность")
-    return chat
+    return DailyDelivery(bot=bot_env.bot, sessions=sessions, clock=clock, sleep=no_sleep)

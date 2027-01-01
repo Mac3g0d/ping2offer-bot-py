@@ -1,53 +1,150 @@
-"""Цикл опроса и проверки при запуске."""
+import asyncio
+import traceback
+
+from unittest.mock import AsyncMock
 
 import pytest
 
-from ping2offer.app import FAILURE
-from ping2offer.bot import Bot
-from ping2offer.settings import ConfigError
-from tests.constants import TEACHER
-from tests.factories import MessageFactory, UpdateFactory
+from aiogram import Bot
+from aiogram.exceptions import AiogramError, TelegramNetworkError
+from aiogram.methods import GetMe, GetUpdates, GetWebhookInfo, SendMessage
+from aiogram.test import BotTestEnvironment, UserActor
+from aiogram.types import Message, Update
+
+from app import dispatcher, prepare, run, run_background
+from common.enum import SettingKey
+from common.exceptions import ConfigError
+from modules.course.board import BoardPublisher
+from modules.course.delivery import DailyDelivery
+from modules.course.services import SettingService
+from modules.course.telegram import Sessions
+from tests.consts import BOT_USERNAME, BROKEN_REPLIES, DAY, FAILURE, ILYA, NO_WEBHOOK, RATE_LIMIT, STRANGER, TEACHER, TEACHER_HOME, TOKEN
+from tests.fixtures.database import FakeClock
+from tests.fixtures.telegram import Sent
 
 
-async def test_loop_handles_updates_and_saves_offset(empty_db, server, serve):
-    empty_db.set("owner", TEACHER)
-    message = MessageFactory.private(TEACHER, "/start")
-    server.updates = [UpdateFactory.build(update_id=i, message=message) for i in (10, 11)]
-    await serve()
-    assert empty_db.val("offset") == "12"
-    assert empty_db.val("username") == "CourseBot"
-    assert len(server.sent()) == 2
-
-
-async def test_one_broken_update_does_not_stop_the_loop(empty_db, server, serve, monkeypatch):
-    empty_db.set("owner", TEACHER)
-    real = Bot.handle
-
-    async def handle(self, update):
-        if update["update_id"] == 10:
-            raise RuntimeError("сбой")
-        await real(self, update)
-
-    monkeypatch.setattr(Bot, "handle", handle)
-    server.updates = [
-        UpdateFactory.build(update_id=10, message=MessageFactory.private(5, "/start")),
-        UpdateFactory.build(update_id=11, message=MessageFactory.private(TEACHER, "/start")),
+async def test_polling_handles_updates_in_order(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> None:
+    people = [TEACHER, STRANGER, TEACHER]
+    updates = [
+        Update(
+            update_id=i,
+            message=Message(
+                message_id=i,
+                date=bot_env.now,
+                chat=bot_env.chat(uid).as_chat(),
+                from_user=bot_env.user(uid).user.as_user(),
+                text="/start",
+            ),
+        )
+        for i, uid in enumerate(people, 10)
     ]
-    await serve()
-    first, second = server.sent()
-    assert first == (5, FAILURE)
-    assert second[0] == TEACHER
-    assert empty_db.val("offset") == "12"
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK)
+    bot_env.on(GetUpdates).returns(updates, times=1).raises(TelegramNetworkError, "timeout")
+    polling = asyncio.create_task(run(bot=bot_env.bot, sessions=sessions, clock=clock))
+
+    await bot_env.wait_for(lambda: bot_env.calls.count(SendMessage) >= len(people))
+
+    await dispatcher.stop_polling()
+    await polling
+    assert [call.chat_id for call in bot_env.calls.all(SendMessage)] == people, "обновления обработаны не по порядку"
 
 
-@pytest.mark.parametrize("problem", ["webhook", "groups", "other bot"])
-async def test_unsafe_start_is_refused(empty_db, server, serve, problem):
-    if problem == "webhook":
-        server.webhook = "https://example.com"
-    elif problem == "groups":
-        server.me["can_join_groups"] = False
-    else:
-        empty_db.set("bot", 1)
-    with pytest.raises(ConfigError):
-        await serve()
-    assert all(method != "getUpdates" for method, _ in server.calls)
+async def test_failure_is_reported_to_user(bot_env: BotTestEnvironment, teacher: UserActor, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("modules.course.request.show", AsyncMock(side_effect=RuntimeError("сбой")))
+
+    await teacher.send("/start")
+
+    bot_env.assert_unhandled()
+    assert FAILURE in teacher.chat.messages[-1].text, "пользователь не узнал о сбое"
+
+
+async def test_bot_works_after_rate_limit(bot_env: BotTestEnvironment, teacher: UserActor, monkeypatch: pytest.MonkeyPatch) -> None:
+    sleep = AsyncMock()
+    monkeypatch.setattr("modules.course.routers.errors.asyncio.sleep", sleep)
+    with bot_env.on(SendMessage).raises(RATE_LIMIT):
+        await teacher.send("/start")
+    bot_env.assert_unhandled()
+
+    await teacher.send("/start")
+
+    sleep.assert_awaited_once_with(RATE_LIMIT.retry_after)
+    assert TEACHER_HOME in teacher.chat.messages[-1].text, "бот перестал отвечать"
+
+
+async def test_start_saves_username(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> None:
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK)
+
+    await prepare(bot=bot_env.bot, sessions=sessions, clock=clock)
+
+    async with sessions.begin() as session:
+        assert await SettingService(session=session).text(SettingKey.USERNAME) == BOT_USERNAME, "имя бота не сохранено"
+
+
+async def test_start_with_webhook_is_refused(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> None:
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK.model_copy(update={"url": "https://example.com"}))
+
+    with pytest.raises(ConfigError, match="webhook"):
+        await prepare(bot=bot_env.bot, sessions=sessions, clock=clock)
+
+
+async def test_start_without_group_access_is_refused(
+    bot_env: BotTestEnvironment,
+    sessions: Sessions,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK)
+    me = (await bot_env.bot.me()).model_copy(update={"can_join_groups": False})
+    monkeypatch.setattr(bot_env.bot, "me", AsyncMock(return_value=me))
+
+    with pytest.raises(ConfigError, match="добавление в группы"):
+        await prepare(bot=bot_env.bot, sessions=sessions, clock=clock)
+
+
+async def test_start_with_foreign_database_is_refused(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) -> None:
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK)
+    async with sessions.begin() as session:
+        await SettingService(session=session).put(key=SettingKey.BOT, value=1)
+
+    with pytest.raises(ConfigError, match="другому боту"):
+        await prepare(bot=bot_env.bot, sessions=sessions, clock=clock)
+
+
+@pytest.mark.parametrize("reply", BROKEN_REPLIES.values(), ids=BROKEN_REPLIES)
+async def test_token_is_not_in_traceback(broken_bot: Bot) -> None:
+    with pytest.raises(AiogramError) as error:
+        await broken_bot.get_me()
+
+    report = "".join(traceback.format_exception(error.value))
+    assert TOKEN not in report, "токен попал в текст ошибки"
+
+
+@pytest.mark.usefixtures("ilya")
+async def test_background_survives_failures(
+    sent: Sent,
+    publisher: BoardPublisher,
+    clock: FakeClock,
+    delivery: DailyDelivery,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    errors = [RuntimeError("сбой"), TelegramNetworkError(method=GetMe(), message="timeout")]
+    done = asyncio.Event()
+    original = delivery.run
+
+    async def fail_twice() -> None:
+        if errors:
+            raise errors.pop()
+        await original()
+        done.set()
+
+    monkeypatch.setattr(delivery, "run", fail_twice)
+    monkeypatch.setattr("app.TICK_SECONDS", 0)
+    clock.time += DAY
+
+    background = asyncio.create_task(run_background(delivery=delivery, publisher=publisher))
+
+    async with asyncio.timeout(5):
+        await done.wait()
+    background.cancel()
+    await asyncio.gather(background, return_exceptions=True)
+    assert len(sent(ILYA)) == 1, "рассылка не восстановилась"

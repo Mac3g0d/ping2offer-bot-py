@@ -34,11 +34,9 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - run: bash -n setup.sh
       - run: docker build -t ping2offer .
-      # Те же ограничения, что в compose.yaml: чужой UID и файловая система только для чтения
-      - name: Проверить запуск
+      - name: Проверить запуск с ограничениями из docker-compose.yml
         run: >
-          docker run --rm --read-only --cap-drop ALL --user 1234:1234
-          --tmpfs /app/data:uid=1234,gid=1234,mode=700
-          ping2offer ping2offer backup
+          docker run --rm --read-only --cap-drop ALL
+          --tmpfs /app/data:uid=65534,gid=65534,mode=700
+          ping2offer .venv/bin/python src/cli.py backup

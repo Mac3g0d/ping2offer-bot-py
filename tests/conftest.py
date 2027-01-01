@@ -1,11 +1,13 @@
-"""Только подключение фикстур. Сами фикстуры — в tests/fixtures, фабрики — в tests/factories."""
-
 pytest_plugins = [
     "tests.fixtures.database",
-    "tests.fixtures.people",
-    "tests.fixtures.quiz",
+    "tests.fixtures.alembic",
     "tests.fixtures.telegram",
-    "tests.fixtures.server",
-    "tests.fixtures.environment",
-    "tests.fixtures.migrations",
+    "tests.fixtures.random_actions",
+    "tests.fixtures.person",
+    "tests.fixtures.quiz",
+    "tests.fixtures.medal",
+    "tests.fixtures.nomination",
+    "tests.fixtures.settings",
+    "tests.fixtures.cli",
+    "tests.factories",
 ]
