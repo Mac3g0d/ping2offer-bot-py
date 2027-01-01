@@ -13,8 +13,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  check:
-    name: Линтер и тесты
+  lint:
+    name: Линтер и типы
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -24,6 +24,17 @@ jobs:
       - uses: jdx/mise-action@v5
       - run: mise run install
       - run: mise run lint
+
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+      - run: mise run install
       - run: mise run test
 
   docker:
