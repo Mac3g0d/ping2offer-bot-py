@@ -58,16 +58,14 @@ async def test_failure_is_reported_to_user(bot_env: BotTestEnvironment, teacher:
     assert FAILURE in teacher.chat.messages[-1].text, "пользователь не узнал о сбое"
 
 
-async def test_bot_works_after_rate_limit(bot_env: BotTestEnvironment, teacher: UserActor, monkeypatch: pytest.MonkeyPatch) -> None:
-    sleep = AsyncMock()
-    monkeypatch.setattr("modules.course.routers.errors.asyncio.sleep", sleep)
+async def test_bot_works_after_rate_limit(bot_env: BotTestEnvironment, teacher: UserActor) -> None:
     with bot_env.on(SendMessage).raises(RATE_LIMIT):
-        await teacher.send("/start")
+        async with asyncio.timeout(1):
+            await teacher.send("/start")
     bot_env.assert_unhandled()
 
     await teacher.send("/start")
 
-    sleep.assert_awaited_once_with(RATE_LIMIT.retry_after)
     assert TEACHER_HOME in teacher.chat.messages[-1].text, "бот перестал отвечать"
 
 

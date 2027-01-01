@@ -3,10 +3,24 @@ import pytest
 from aiogram.methods import EditMessageText
 from aiogram.test import BotTestEnvironment, UserActor
 
-from modules.course.models import Job, Medal, Person
-from modules.course.services import BoardService, InterviewService, JobService, MedalService
+from modules.course.models import EarnedMedal, Job, Medal, Person
+from modules.course.services import BoardService, EarnedMedalService, InterviewService, JobService, MedalService
 from modules.course.telegram import Sessions
-from tests.consts import BAD_JOB_TITLES, GROUP, HOUR, ILYA, JANUARY, JANUARY_CLOSED, STALE, STUDENT_HOME, TEACHER, TIMUR
+from tests.consts import (
+    BAD_JOB_TITLES,
+    GROUP,
+    HOUR,
+    ILYA,
+    JANUARY,
+    JANUARY_CLOSED,
+    JANUARY_FIRST_AFTERNOON,
+    JANUARY_SECOND,
+    KAMCHATKA_BUTTON,
+    STALE,
+    STUDENT_HOME,
+    TEACHER,
+    TIMUR,
+)
 from tests.fixtures.database import FakeClock
 from tests.fixtures.telegram import Click, Press, Sent
 
@@ -137,6 +151,23 @@ async def test_student_shares_medal_once(press: Press, click: Click, sent: Sent,
 
     assert len(sent(GROUP)) == 1, "медаль объявлена не один раз"
     assert medal.title in sent(GROUP)[0], "объявлена другая медаль"
+
+
+@pytest.mark.parametrize("uid", [ILYA, TEACHER])
+async def test_medal_date_uses_student_zone(
+    bot_env: BotTestEnvironment,
+    press: Press,
+    earned_medal: EarnedMedal,
+    sessions: Sessions,
+    uid: int,
+) -> None:
+    async with sessions.begin() as session:
+        await EarnedMedalService(session=session).update({"created_at": JANUARY_FIRST_AFTERNOON}, item_id=earned_medal.id)
+    await press(ILYA, KAMCHATKA_BUTTON)
+
+    await press(uid, f"item:{ILYA}:{earned_medal.medal_id}")
+
+    assert f"Получена {JANUARY_SECOND}" in bot_env.chat(uid).messages[-1].text, "дата не в поясе ученика"
 
 
 @pytest.mark.usefixtures("earned_medal", "timur")

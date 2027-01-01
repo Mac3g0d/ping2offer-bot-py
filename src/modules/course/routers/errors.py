@@ -1,10 +1,7 @@
-import asyncio
-
 import structlog
 
 from aiogram import Bot, Router
 from aiogram.enums import ChatType
-from aiogram.exceptions import TelegramRetryAfter
 from aiogram.types import ErrorEvent
 
 from common.enum import SettingKey
@@ -19,14 +16,15 @@ router = Router(name="errors")
 
 @router.errors()
 async def report_failure(event: ErrorEvent, bot: Bot, sessions: Sessions) -> None:
-    """Ошибка в одном обновлении не останавливает остальные. О сбое в группе узнаёт преподаватель."""
+    """Ошибка в одном обновлении не останавливает остальные. О сбое в группе узнаёт преподаватель.
+
+    При превышении лимита Telegram здесь не ждём: обновления идут по одному, пауза остановила бы бота для всех.
+    """
     error = event.exception
     if isinstance(error, TELEGRAM_ERRORS):
         log.error("telegram request failed", error_type=type(error).__name__, reason=getattr(error, "message", ""))
     else:
         log.error("update handling failed", exc_info=error)
-    if isinstance(error, TelegramRetryAfter):
-        await asyncio.sleep(error.retry_after)
     callback = event.update.callback_query
     message = callback.message if callback else event.update.message
     if message and message.chat.type == ChatType.PRIVATE:

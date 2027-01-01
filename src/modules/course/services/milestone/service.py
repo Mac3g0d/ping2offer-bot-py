@@ -22,11 +22,7 @@ class MilestoneService(SQLAlchemyAsyncRepositoryService[Milestone, MilestoneRepo
         today = await preferences.local(person_id=person_id, now=now)
         if old < 0:
             await preferences.change(person_id=person_id, last_send=today.day if today.time > SEND_FROM else None)
-        events = []
         if defense and 0 <= old < course.interviews and new == old + 1:
-            events += [f"pass-{old}", "first"]
-        if new == course.employed and old >= 0:
-            events.append("job")
-        for event in events:
-            if not await self.exists(person_id=person_id, event=event):
-                await self.create(Milestone(person_id=person_id, event=event, day=today.day))
+            for event in (f"pass-{old}", "first"):
+                if not await self.exists(person_id=person_id, event=event):
+                    await self.create(Milestone(person_id=person_id, event=event, day=today.day))

@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Final
 
 from aiogram.enums import ChatType
@@ -35,6 +35,9 @@ WEEK: Final = 7 * DAY
 
 MONDAY: Final = ms("2027-01-04T07:00:00Z")
 JANUARY_FIRST: Final = "2027-01-01"
+JANUARY_SECOND: Final = "2027-01-02"
+JANUARY_FIRST_AFTERNOON: Final = datetime(2027, 1, 1, 13, tzinfo=UTC)
+KAMCHATKA_BUTTON: Final = "city:11"
 JANUARY: Final = "2027-01"
 FEBRUARY: Final = "2027-02"
 JANUARY_LAST_MOMENT: Final = ms("2027-01-31T21:59:59Z")

@@ -66,9 +66,11 @@ docker compose cp bot:/app/data/backup-ЧИСЛО.sqlite .
 
 ```bash
 docker compose stop bot
-docker compose run --rm -T bot sh -c 'umask 077; cat > data/course.sqlite' < backup-ЧИСЛО.sqlite
+docker compose run --rm -T bot sh -c 'umask 077; rm -f data/course.sqlite-journal; cat > data/course.sqlite' < backup-ЧИСЛО.sqlite
 docker compose start bot
 ```
+
+Файл `course.sqlite-journal` остаётся после аварийной остановки. Если его не удалить, SQLite применит старый журнал к восстановленной базе и испортит её.
 
 Затем обнови карту в меню преподавателя. Не проверяй копию на втором боте с рабочим токеном.
 

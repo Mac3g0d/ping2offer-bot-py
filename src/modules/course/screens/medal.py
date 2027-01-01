@@ -2,10 +2,11 @@ from collections.abc import Sequence
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from common.clock import calendar
 from common.keyboard import AWARDS_BUTTON, HOME, Row, btn, paged
 from modules.course.models import EarnedMedal, Medal, Person
 from modules.course.schemas import Screen
-from modules.course.services import BadgeService, EarnedMedalService
+from modules.course.services import BadgeService, EarnedMedalService, PreferencesService
 
 
 async def shelf_screen(*, session: AsyncSession, owner: Person | None, title: str, page: int | None, own: bool) -> Screen:
@@ -25,9 +26,19 @@ async def shelf_screen(*, session: AsyncSession, owner: Person | None, title: st
     return Screen("\n".join(text), keyboard)
 
 
-def medal_screen(*, medal: Medal, earned: EarnedMedal | None, owner: Person | None, actions: Sequence[Row]) -> Screen:
+async def medal_screen(
+    *,
+    session: AsyncSession,
+    medal: Medal,
+    earned: EarnedMedal | None,
+    owner: Person | None,
+    actions: Sequence[Row],
+) -> Screen:
+    """Дата получения — в поясе ученика."""
     text = f"{medal.topic} · {medal.title}\n\n{medal.task}"
     if earned:
-        text += f"\n\n✅ Получена {earned.created_at:%Y-%m-%d}"
+        zone = (await PreferencesService(session=session).current(earned.person_id)).zone
+        received = calendar(ms=int(earned.created_at.timestamp() * 1000), zone=zone)
+        text += f"\n\n✅ Получена {received.day}"
     chat = owner.telegram_id if owner else 0
     return Screen(text, [*actions, [btn(text="К коллекции", data=f"shelf:{chat}:0")], HOME])

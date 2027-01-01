@@ -130,13 +130,13 @@ async def open_medal(_: CallbackQuery, request: Request, args: Args) -> None:
     async with request.sessions.begin() as session:
         owner = await PersonService(session=session).by_telegram_id(uid)
         medal = await MedalService(session=session).get_one_or_none(id=args.uuid(1))
-        earned = await EarnedMedalService(session=session).find(person_id=owner.id, medal_id=medal.id) if owner and medal else None
-    if not medal or not (uid == 0 or (owner and owner.step >= 0)):
-        await request.reply_stale()
-        return
-    grantable = owner and not earned
-    actions = [[btn(text=f"Выдать медаль ученику {owner.alias}", data=f"give:{uid}:{medal.id}")]] if owner and grantable else []
-    await request.reply(medal_screen(medal=medal, earned=earned, owner=owner, actions=actions))
+        if medal and (uid == 0 or (owner and owner.step >= 0)):
+            earned = await EarnedMedalService(session=session).find(person_id=owner.id, medal_id=medal.id) if owner else None
+            actions = [[btn(text=f"Выдать медаль ученику {owner.alias}", data=f"give:{uid}:{medal.id}")]] if owner and not earned else []
+            screen = await medal_screen(session=session, medal=medal, earned=earned, owner=owner, actions=actions)
+        else:
+            screen = None
+    await (request.reply(screen) if screen else request.reply_stale())
 
 
 @router.callback_query(Action("preview"))

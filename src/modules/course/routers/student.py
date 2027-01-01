@@ -72,7 +72,7 @@ async def open_medal(_: CallbackQuery, request: Request, args: Args) -> None:
             group = await SettingService(session=session).text(SettingKey.GROUP)
             shareable = earned and not earned.shared and group
             actions = [[btn(text="Поделиться медалью", data=f"share:{medal.id}")]] if shareable else []
-            screen = medal_screen(medal=medal, earned=earned, owner=request.student, actions=actions)
+            screen = await medal_screen(session=session, medal=medal, earned=earned, owner=request.student, actions=actions)
     await (request.reply(screen) if screen else request.reply_stale())
 
 
