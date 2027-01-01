@@ -122,17 +122,17 @@ async def ask_step(_: CallbackQuery, request: Request, target: Person, args: Arg
 @card_router.callback_query(Action("move"))
 async def move(_: CallbackQuery, request: Request, target: Person, args: Args) -> None:
     uid, old, new = target.telegram_id, target.step, args.number(2)
+    defense = args.text(3) == DEFENSE
     async with request.sessions.begin() as session:
         moved = await PersonService(session=session).move(person_id=target.id, revision=args.number(1), step=new)
         if moved and new is not None:
-            defense = args.text(3) == DEFENSE
             milestones = MilestoneService(session=session)
             await milestones.record(person_id=target.id, old=old, new=new, defense=defense, now=request.now)
     if not moved or new is None:
         await request.reply_stale()
         return
     synced = await request.publisher.try_sync()
-    sent = await request.notify(chat_id=uid, screen=_move_notice(old=old, new=new))
+    sent = await request.notify(chat_id=uid, screen=_move_notice(old=old, new=new, defense=defense))
     report = f"{target.alias} · {course.label(new)}\n{course.rank_line(new)}"
     if not synced:
         report += "\nИзменение сохранено, но карта не обновилась. Проверь настройки группы."
@@ -142,8 +142,8 @@ async def move(_: CallbackQuery, request: Request, target: Person, args: Args) -
     await request.reply(Screen(report, [*job, card_row(uid), HOME]))
 
 
-def _move_notice(*, old: int, new: int) -> Screen:
-    passed = 0 <= old < course.interviews and new == old + 1
+def _move_notice(*, old: int, new: int, defense: bool) -> Screen:
+    passed = defense and 0 <= old < course.interviews and new == old + 1
     if old < 0:
         head = "Заявка принята!"
     elif new == course.employed:

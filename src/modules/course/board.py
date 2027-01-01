@@ -13,21 +13,22 @@ class BoardPublisher:
     """Карта в группе: один пост, который бот редактирует.
 
     Публикации идут по очереди: карту обновляют и обработчики, и фоновая задача.
+    Под lock меняют и саму группу: иначе публикация, начатая раньше, записала бы прежнюю.
     """
 
     def __init__(self, *, bot: Bot, sessions: Sessions) -> None:
         self.bot = bot
         self.sessions = sessions
-        self._lock = asyncio.Lock()
+        self.lock = asyncio.Lock()
 
     async def publish(self, *, chat_id: int, thread_id: int) -> None:
         """Отправляет новый пост и запоминает группу."""
-        async with self._lock:
+        async with self.lock:
             await self._publish(chat_id=chat_id, thread_id=thread_id)
 
     async def sync(self) -> None:
         """Обновляет пост, если прогресс изменился. Если поста в группе ещё нет, отправляет его."""
-        async with self._lock:
+        async with self.lock:
             async with self.sessions.begin() as session:
                 settings = SettingService(session=session)
                 group, post = await settings.number(SettingKey.GROUP), await settings.number(SettingKey.POST)

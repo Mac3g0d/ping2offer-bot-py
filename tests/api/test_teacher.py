@@ -8,6 +8,7 @@ from modules.course.services import BoardService, EarnedMedalService, InterviewS
 from modules.course.telegram import Sessions
 from tests.consts import (
     BAD_JOB_TITLES,
+    DEFENSE_MOVE,
     GROUP,
     HOUR,
     ILYA,
@@ -16,9 +17,11 @@ from tests.consts import (
     JANUARY_FIRST_AFTERNOON,
     JANUARY_SECOND,
     KAMCHATKA_BUTTON,
+    MANUAL_MOVE,
     STALE,
     STUDENT_HOME,
     TEACHER,
+    TEACHER_HOME,
     TIMUR,
 )
 from tests.fixtures.database import FakeClock
@@ -266,3 +269,21 @@ async def test_interview_of_closed_month_is_rejected(
     assert STALE in teacher.chat.messages[-1].text, "принято собеседование закрытого месяца"
     async with sessions.begin() as session:
         assert await InterviewService(session=session).count() == 0, "собеседование сохранено"
+
+
+@pytest.mark.usefixtures("alumnus")
+@pytest.mark.parametrize("form", ["new", f"job:{ILYA}"])
+async def test_command_closes_form(bot_env: BotTestEnvironment, press: Press, form: str) -> None:
+    await press(TEACHER, form)
+
+    await bot_env.user(TEACHER).send("/start")
+
+    assert TEACHER_HOME in bot_env.chat(TEACHER).messages[-1].text, "команда принята за ввод в форму"
+
+
+@pytest.mark.usefixtures("ilya")
+@pytest.mark.parametrize(("data", "head"), [(DEFENSE_MOVE, "✓ Зачтено"), (MANUAL_MOVE, "Этап обновлён")], ids=["defense", "manual"])
+async def test_only_defense_is_announced_as_passed(press: Press, sent: Sent, data: str, head: str) -> None:
+    await press(TEACHER, data)
+
+    assert sent(ILYA)[-1].startswith(head), "ученик получил неверное сообщение об этапе"

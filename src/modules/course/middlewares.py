@@ -20,7 +20,7 @@ type Handler = Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]]
 class RequestMiddleware(BaseMiddleware):
     """Собирает Request. Сообщения ботов и события без отправителя дальше не идут, кроме переноса группы.
 
-    В личном чате кнопка или команда закрывает открытую форму, но обработчик её ещё видит.
+    В личном чате кнопка или команда закрывает открытую форму. Кнопка её ещё видит, а команда не считается вводом в форму.
     """
 
     async def __call__(self, handler: Handler, event: TelegramObject, data: dict[str, Any]) -> Any:
@@ -43,9 +43,10 @@ class RequestMiddleware(BaseMiddleware):
             if person and private:
                 await PreferencesService(session=session).unblock(person.id)
         form = await read_form(context=context, now=clock()) if private else None
-        if private and (isinstance(event, CallbackQuery) or (event.text or "").startswith("/")):
+        command = isinstance(event, Message) and (event.text or "").startswith("/")
+        if private and (isinstance(event, CallbackQuery) or command):
             await context.clear()
-        data["raw_state"] = form.state if form else None
+        data["raw_state"] = form.state if form and not command else None
         data["request"] = Request(
             bot=data["bot"],
             sessions=sessions,

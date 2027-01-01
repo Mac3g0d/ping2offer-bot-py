@@ -4,6 +4,7 @@ import structlog
 
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.strategy import FSMStrategy
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -11,7 +12,13 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from common.clock import Clock, now_ms
 from common.enum import SettingKey
 from common.exceptions import ConfigError
-from core.consts import BOARD_RETRY_SECONDS, POLLING_TIMEOUT_SECONDS, SHUTDOWN_TIMEOUT_SECONDS, TICK_SECONDS
+from core.consts import (
+    BOARD_RETRY_SECONDS,
+    POLLING_TIMEOUT_SECONDS,
+    REQUEST_TIMEOUT_SECONDS,
+    SHUTDOWN_TIMEOUT_SECONDS,
+    TICK_SECONDS,
+)
 from modules.course.board import BoardPublisher
 from modules.course.delivery import DailyDelivery
 from modules.course.middlewares import RequestMiddleware
@@ -30,7 +37,9 @@ dispatcher.include_router(router)
 
 
 def build_bot(token: str) -> Bot:
-    return Bot(token, default=DefaultBotProperties(link_preview_is_disabled=True))
+    """Обновления идут по одному, поэтому зависший запрос задерживает всех: ждём его недолго."""
+    session = AiohttpSession(timeout=REQUEST_TIMEOUT_SECONDS)
+    return Bot(token, session=session, default=DefaultBotProperties(link_preview_is_disabled=True))
 
 
 async def prepare(*, bot: Bot, sessions: async_sessionmaker[AsyncSession], clock: Clock) -> None:
@@ -71,7 +80,10 @@ async def run_background(*, delivery: DailyDelivery, publisher: BoardPublisher) 
 
 
 async def run(*, bot: Bot, sessions: async_sessionmaker[AsyncSession], clock: Clock = now_ms) -> None:
-    """Обновления обрабатываются строго по очереди. При остановке бот дожидается конца текущего."""
+    """Обновления обрабатываются строго по очереди. При остановке бот дожидается конца текущего.
+
+    Начатая отправка вопроса или карты тоже завершается: иначе после запуска она повторилась бы.
+    """
     await prepare(bot=bot, sessions=sessions, clock=clock)
     publisher = BoardPublisher(bot=bot, sessions=sessions)
     delivery = DailyDelivery(bot=bot, sessions=sessions, clock=clock)
@@ -90,5 +102,6 @@ async def run(*, bot: Bot, sessions: async_sessionmaker[AsyncSession], clock: Cl
             publisher=publisher,
         )
     finally:
-        background.cancel()
+        async with delivery.lock, publisher.lock:
+            background.cancel()
         await asyncio.gather(background, return_exceptions=True)

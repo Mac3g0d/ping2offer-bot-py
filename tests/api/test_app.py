@@ -11,9 +11,10 @@ from aiogram.methods import GetMe, GetUpdates, GetWebhookInfo, SendMessage
 from aiogram.test import BotTestEnvironment, UserActor
 from aiogram.types import Message, Update
 
-from app import dispatcher, prepare, run, run_background
+from app import build_bot, dispatcher, prepare, run, run_background
 from common.enum import SettingKey
 from common.exceptions import ConfigError
+from core.consts import REQUEST_TIMEOUT_SECONDS
 from modules.course.board import BoardPublisher
 from modules.course.delivery import DailyDelivery
 from modules.course.services import SettingService
@@ -47,6 +48,33 @@ async def test_polling_handles_updates_in_order(bot_env: BotTestEnvironment, ses
     await dispatcher.stop_polling()
     await polling
     assert [call.chat_id for call in bot_env.calls.all(SendMessage)] == people, "обновления обработаны не по порядку"
+
+
+@pytest.mark.usefixtures("ilya")
+async def test_stop_waits_for_question_being_sent(
+    bot_env: BotTestEnvironment,
+    sent: Sent,
+    delivery: DailyDelivery,
+    clock: FakeClock,
+    slow_reply: asyncio.Event,
+) -> None:
+    clock.time += DAY
+    bot_env.on(GetWebhookInfo).returns(NO_WEBHOOK)
+    bot_env.on(GetUpdates).raises(TelegramNetworkError, "timeout")
+    polling = asyncio.create_task(run(bot=bot_env.bot, sessions=delivery.sessions, clock=clock))
+    await slow_reply.wait()
+    await dispatcher.stop_polling()
+    await polling
+
+    await delivery.run()
+
+    assert len(sent(ILYA)) == 1, "после перезапуска вопрос пришёл второй раз"
+
+
+async def test_hanging_request_is_dropped_soon() -> None:
+    bot = build_bot(TOKEN)
+
+    assert bot.session.timeout == REQUEST_TIMEOUT_SECONDS, "зависший запрос надолго остановит бота"
 
 
 async def test_failure_is_reported_to_user(bot_env: BotTestEnvironment, teacher: UserActor, monkeypatch: pytest.MonkeyPatch) -> None:

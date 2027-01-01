@@ -60,7 +60,7 @@ async def ask_detach(_: CallbackQuery, request: Request) -> None:
 @router.callback_query(Action("unlink"))
 async def detach(callback: CallbackQuery, request: Request, args: Args) -> None:
     """Согласие на показ должностей относилось к отключённой группе."""
-    async with request.sessions.begin() as session:
+    async with request.publisher.lock, request.sessions.begin() as session:
         settings = SettingService(session=session)
         shown = (await settings.text(SettingKey.GROUP), await settings.text(SettingKey.POST))
         valid = shown == (args.text(0), args.text(1))

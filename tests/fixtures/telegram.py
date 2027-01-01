@@ -27,6 +27,7 @@ from tests.consts import (
     MESSAGE_LIMIT,
     NEWCOMER,
     OTHER_GROUP,
+    SLOW_REPLY_SECONDS,
     STRANGER,
     SUPERGROUP,
     TEACHER,
@@ -70,7 +71,10 @@ def bot_blueprint() -> Blueprint:
 
 
 @pytest.fixture
-def bot_dispatcher() -> Dispatcher:
+def bot_dispatcher(monkeypatch: pytest.MonkeyPatch) -> Dispatcher:
+    """Диспетчер общий, а цикл событий у каждого теста свой: сигналы остановки от прежнего цикла не подходят."""
+    monkeypatch.setattr(dispatcher, "_stop_signal", None)
+    monkeypatch.setattr(dispatcher, "_stopped_signal", None)
     return dispatcher
 
 
@@ -192,3 +196,19 @@ def delivery(bot_env: BotTestEnvironment, sessions: Sessions, clock: FakeClock) 
     async def no_sleep(_: float) -> None: ...
 
     return DailyDelivery(bot=bot_env.bot, sessions=sessions, clock=clock, sleep=no_sleep)
+
+
+@pytest.fixture
+def slow_reply(bot_env: BotTestEnvironment) -> asyncio.Event:
+    """Telegram принимает сообщение сразу, а отвечает с задержкой. Событие срабатывает, когда первое сообщение принято."""
+    accepted = asyncio.Event()
+
+    async def delay(make_request: NextRequestMiddlewareType[Any], bot: Bot, method: TelegramMethod[Any]) -> Any:
+        response = await make_request(bot, method)
+        if isinstance(method, SendMessage):
+            accepted.set()
+            await asyncio.sleep(SLOW_REPLY_SECONDS)
+        return response
+
+    bot_env.session.middleware(delay)
+    return accepted

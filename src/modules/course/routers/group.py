@@ -24,7 +24,7 @@ async def follow_migration(message: Message, bot: Bot, sessions: Sessions, publi
 
     Если новый пост сейчас не отправился, его отправит фоновая задача.
     """
-    async with sessions.begin() as session:
+    async with publisher.lock, sessions.begin() as session:
         settings = SettingService(session=session)
         if message.chat.id != await settings.number(SettingKey.GROUP):
             return

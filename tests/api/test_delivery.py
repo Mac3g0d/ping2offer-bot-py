@@ -1,3 +1,5 @@
+from unittest.mock import AsyncMock
+
 import pytest
 
 from aiogram.exceptions import TelegramNetworkError
@@ -143,3 +145,13 @@ async def test_delivery_waits_for_blocked_student(
     await delivery.run()
 
     assert bot_env.calls.count(SendMessage) == count, "неверная рассылка заблокировавшему"
+
+
+@pytest.mark.usefixtures("ilya", "timur")
+async def test_failure_on_one_student_does_not_stop_others(delivery: DailyDelivery, monkeypatch: pytest.MonkeyPatch) -> None:
+    show = AsyncMock(side_effect=[RuntimeError("сбой"), None])
+    monkeypatch.setattr("modules.course.delivery.show", show)
+
+    await delivery.run()
+
+    assert [call.kwargs["chat_id"] for call in show.await_args_list] == [ILYA, TIMUR], "сбой на одном ученике остановил рассылку"

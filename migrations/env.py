@@ -8,7 +8,7 @@ from sqlalchemy import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from common.models import Base
-from core.db import engine
+from core.db import engine, schema_transaction
 from core.settings import settings
 
 
@@ -31,7 +31,7 @@ def run(connection: Connection) -> None:
 
 
 async def run_on_engine(engine: AsyncEngine) -> None:
-    async with engine.begin() as connection:
+    async with schema_transaction(engine) as connection:
         await connection.run_sync(run)
     await engine.dispose()
 

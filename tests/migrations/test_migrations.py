@@ -11,7 +11,14 @@ from pytest_alembic.tests import (
     test_upgrade,
 )
 
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine
+
+from common.exceptions import ConfigError
 from core.db import build_engine, upgrade_database
+from modules.course.models import EarnedMedal
+from modules.course.services import EarnedMedalService, PersonService
+from modules.course.telegram import Sessions
 
 
 __all__ = [
@@ -55,3 +62,28 @@ async def test_failed_upgrade_changes_nothing(conflicting_path: Path) -> None:
     await engine.dispose()
     with closing(sqlite3.connect(conflicting_path)) as connection:
         assert list(connection.iterdump()) == before, "неудачная миграция изменила базу"
+    assert not list(conflicting_path.parent.glob("backup-*")), "копии накапливаются при каждом перезапуске"
+
+
+@pytest.mark.usefixtures("rebuild_person", "outdated_revision")
+async def test_rebuilt_table_keeps_related_rows(
+    async_engine: AsyncEngine,
+    database_path: Path,
+    earned_medal: EarnedMedal,
+    sessions: Sessions,
+) -> None:
+    await upgrade_database(engine=async_engine, path=database_path)
+
+    async with sessions.begin() as session:
+        assert await EarnedMedalService(session=session).exists(id=earned_medal.id), "миграция удалила записи ученика"
+        foreign_keys = await session.scalar(text("PRAGMA foreign_keys"))
+    assert foreign_keys == 1, "внешние ключи остались выключены"
+
+
+@pytest.mark.usefixtures("delete_people", "outdated_revision", "earned_medal")
+async def test_broken_links_cancel_upgrade(async_engine: AsyncEngine, database_path: Path, sessions: Sessions) -> None:
+    with pytest.raises(ConfigError, match="связи"):
+        await upgrade_database(engine=async_engine, path=database_path)
+
+    async with sessions.begin() as session:
+        assert await PersonService(session=session).count() == 1, "изменения не отменены"

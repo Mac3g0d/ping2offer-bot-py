@@ -2,6 +2,8 @@ import asyncio
 
 from collections.abc import Awaitable, Callable
 
+import structlog
+
 from aiogram import Bot
 from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -23,7 +25,12 @@ from modules.course.services.question.repo import QuestionRepository
 from modules.course.telegram import TELEGRAM_ERRORS, Sessions, show
 
 
+log = structlog.get_logger(__name__)
+
+
 class DailyDelivery:
+    """Под lock идёт отправка вопроса вместе с записью о ней."""
+
     def __init__(
         self,
         *,
@@ -36,18 +43,24 @@ class DailyDelivery:
         self.sessions = sessions
         self.clock = clock
         self.sleep = sleep
+        self.lock = asyncio.Lock()
 
     async def run(self) -> None:
-        """Подводит итоги месяца и рассылает вопросы тем, у кого наступило 10:00."""
+        """Подводит итоги месяца и рассылает вопросы тем, у кого наступило 10:00. Сбой на одном ученике не мешает остальным."""
         async with self.sessions.begin() as session:
             await NominationService(session=session).settle(self.clock())
             people = sorted(await PersonService(session=session).enrolled(), key=lambda person: person.telegram_id)
         for person in people:
-            async with self.sessions.begin() as session:
-                due = await self._is_due(session=session, person=person)
-            if not due:
-                continue
-            pause = await self._deliver(person)
+            try:
+                async with self.sessions.begin() as session:
+                    due = await self._is_due(session=session, person=person)
+                if not due:
+                    continue
+                async with self.lock:
+                    pause = await self._deliver(person)
+            except Exception as e:
+                log.exception("question not delivered")
+                pause = await self._postpone(person=person, error=e)
             if pause:
                 await self.sleep(pause)
                 return

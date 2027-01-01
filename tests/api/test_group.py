@@ -172,6 +172,26 @@ async def test_change_during_update_is_not_lost(
     assert "Новая подпись" in (bot_env.calls.all(EditMessageText)[-1].text or ""), "изменение во время отправки потеряно"
 
 
+async def test_detach_during_publication_is_refused(
+    bot_env: BotTestEnvironment,
+    press: Press,
+    publisher: BoardPublisher,
+    sessions: Sessions,
+    slow_reply: asyncio.Event,
+) -> None:
+    async with sessions.begin() as session:
+        settings = SettingService(session=session)
+        await settings.put(key=SettingKey.POST, value="")
+        await settings.mark_board_dirty()
+    publication = asyncio.create_task(publisher.sync())
+    await slow_reply.wait()
+
+    await press(TEACHER, f"unlink:{GROUP}:")
+
+    await publication
+    assert STALE in bot_env.chat(TEACHER).messages[-1].text, "преподавателю сообщили об отключении, которого нет"
+
+
 async def test_supergroup_gets_new_board(teacher: UserActor, sent: Sent, sessions: Sessions) -> None:
     await teacher.in_(GROUP).send(fields={"migrate_to_chat_id": SUPERGROUP})
 

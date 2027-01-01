@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine
 
 from common.clock import now_ms
 from core.consts import PROJECT_ROOT
+from core.db.alchemy import schema_transaction
 from core.db.backup import copy_database
 
 
@@ -32,16 +33,23 @@ def _upgrade(connection: Connection) -> None:
 
 
 async def upgrade_database(*, engine: AsyncEngine, path: Path) -> None:
-    """Применяет новые миграции одной транзакцией. Непустую базу сначала копирует рядом."""
+    """Применяет новые миграции одной транзакцией. Непустую базу сначала копирует рядом.
+
+    При ошибке база остаётся прежней, поэтому копия удаляется: иначе каждый перезапуск добавлял бы ещё одну.
+    """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     head = ScriptDirectory.from_config(alembic_config()).get_current_head()
     async with engine.connect() as connection:
         current, has_data = await connection.run_sync(_inspect)
     if current == head:
         return
+    target = path.with_name(f"backup-{now_ms()}-before-{head}.sqlite")
     if has_data:
-        target = path.with_name(f"backup-{now_ms()}-before-{head}.sqlite")
         await copy_database(source=path, target=target)
         log.info("database copied before schema upgrade", path=str(target))
-    async with engine.begin() as connection:
-        await connection.run_sync(_upgrade)
+    try:
+        async with schema_transaction(engine) as connection:
+            await connection.run_sync(_upgrade)
+    except Exception:
+        target.unlink(missing_ok=True)
+        raise
