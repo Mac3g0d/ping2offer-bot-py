@@ -5,7 +5,7 @@ setup:
 	mise run install
 
 up:
-	mise run docker:up
+	mise run up
 
 lint:
 	mise run lint

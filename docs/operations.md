@@ -18,7 +18,7 @@ docker compose start bot
 
 ```bash
 git pull
-mise run docker:up
+mise run up
 ```
 
 ## Логи

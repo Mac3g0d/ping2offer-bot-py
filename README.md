@@ -23,8 +23,8 @@ git clone https://github.com/Mac3g0d/ping2offer-bot-py.git ping2offer
 cd ping2offer
 mise trust && mise install          # разрешить mise.toml, поставить Python и uv
 (umask 077; cp .env.example .env)   # впиши токен в TOKEN
-mise run docker:up
-mise run docker:pair
+mise run up
+mise run pair
 ```
 
 Последняя команда покажет код привязки преподавателя. Дальше — [руководство](docs/guide.md).
@@ -45,9 +45,9 @@ mise run docker:pair
 
 | Команда | Что делает |
 |---|---|
-| `mise run docker:up`, `mise run docker:pair` | Собрать и запустить бота в Docker, код привязки |
+| `mise run up`, `mise run pair` | Собрать и запустить бота в Docker, код привязки |
 | `mise install`, `mise run install` | Python, uv и зависимости |
-| `mise run start`, `mise run pair` | Локальный бот с отдельным тестовым токеном и код привязки |
+| `mise run start`, `mise run pair:local` | Локальный бот с отдельным тестовым токеном и код привязки |
 | `mise run ci` | Линтер, типы и тесты, как в CI |
 | `mise run format` | Исправить форматирование |
 | `mise run migration "что меняется"` | Новая миграция по изменениям моделей |
