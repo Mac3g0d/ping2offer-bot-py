@@ -50,7 +50,9 @@ async def give_thanks(message: Message, request: Request) -> None:
     async with request.sessions.begin() as session:
         if message.chat.id != await SettingService(session=session).number(SettingKey.GROUP):
             return
-        helper = reply.from_user if reply and not reply.sender_chat else None
+        # В теме форума Telegram сам ставит ответом сообщение о её создании
+        answered = reply and not reply.sender_chat and not reply.forum_topic_created
+        helper = reply.from_user if reply and answered else None
         accepted = (
             helper is not None
             and not helper.is_bot

@@ -10,6 +10,7 @@ from sqlalchemy import Connection, inspect
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from common.clock import now_ms
+from common.exceptions import ConfigError
 from core.consts import PROJECT_ROOT
 from core.db.alchemy import schema_transaction
 from core.db.backup import copy_database
@@ -36,6 +37,7 @@ async def upgrade_database(*, engine: AsyncEngine, path: Path) -> None:
     """Применяет новые миграции одной транзакцией. Непустую базу сначала копирует рядом.
 
     При ошибке база остаётся прежней, поэтому копия удаляется: иначе каждый перезапуск добавлял бы ещё одну.
+    Бросает ConfigError, если таблицы в базе есть, а версии схемы нет: это база прежнего бота.
     """
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     head = ScriptDirectory.from_config(alembic_config()).get_current_head()
@@ -43,11 +45,14 @@ async def upgrade_database(*, engine: AsyncEngine, path: Path) -> None:
         current, has_data = await connection.run_sync(_inspect)
     if current == head:
         return
+    if has_data and current is None:
+        msg = "Базу создал прежний бот, её формат не подходит. Убери файл course.sqlite из каталога данных."
+        raise ConfigError(msg)
     target = path.with_name(f"backup-{now_ms()}-before-{head}.sqlite")
-    if has_data:
-        await copy_database(source=path, target=target)
-        log.info("database copied before schema upgrade", path=str(target))
     try:
+        if has_data:
+            await copy_database(source=path, target=target)
+            log.info("database copied before schema upgrade", path=str(target))
         async with schema_transaction(engine) as connection:
             await connection.run_sync(_upgrade)
     except Exception:

@@ -4,7 +4,7 @@ from typing import Final
 from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramRetryAfter
 from aiogram.methods import SendMessage
-from aiogram.types import Chat, WebhookInfo
+from aiogram.types import Chat, ForumTopicCreated, WebhookInfo
 
 from common.enum import NominationKind
 
@@ -60,6 +60,7 @@ NO_WEBHOOK: Final = WebhookInfo(url="", has_custom_certificate=False, pending_up
 RATE_LIMIT: Final = TelegramRetryAfter(method=SendMessage(chat_id=ILYA, text=""), message="Too Many Requests", retry_after=30)
 MANUAL_MOVE: Final = f"move:{ILYA}:0:1"
 DEFENSE_MOVE: Final = f"{MANUAL_MOVE}:pass"
+TOPIC: Final = ForumTopicCreated(name="Вопросы", icon_color=0)
 SLOW_REPLY_SECONDS: Final = 0.02
 FAILURE: Final = "Не удалось завершить действие"
 

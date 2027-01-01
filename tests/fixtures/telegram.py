@@ -14,9 +14,11 @@ from aiogram.test import Blueprint, BotTestEnvironment, UserActor
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app import dispatcher
+from common.enum import SettingKey
 from common.text import tg_len
 from modules.course.board import BoardPublisher
 from modules.course.delivery import DailyDelivery
+from modules.course.services import SettingService
 from modules.course.telegram import Sessions
 from tests.consts import (
     BOARD_POST,
@@ -212,3 +214,15 @@ def slow_reply(bot_env: BotTestEnvironment) -> asyncio.Event:
 
     bot_env.session.middleware(delay)
     return accepted
+
+
+@pytest.fixture
+async def publication(publisher: BoardPublisher, sessions: Sessions, slow_reply: asyncio.Event) -> asyncio.Task[None]:
+    """Первая публикация карты: Telegram её уже принял, но бот ещё не записал номер поста."""
+    async with sessions.begin() as session:
+        settings = SettingService(session=session)
+        await settings.put(key=SettingKey.POST, value="")
+        await settings.mark_board_dirty()
+    task = asyncio.create_task(publisher.sync())
+    await slow_reply.wait()
+    return task
