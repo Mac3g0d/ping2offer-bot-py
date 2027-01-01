@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Ping2Offer runtime data and secrets
+data/
+private/
+.env
+*.sqlite*

@@ -1,0 +1,45 @@
+min_version = "2025.1.0"
+
+[tools]
+python = "3.14"
+uv = "0.14"
+
+[tasks.install]
+description = "Установить зависимости"
+run = "uv sync --locked"
+
+[tasks.start]
+description = "Запустить бота локально для разработки"
+run = "uv run python src/cli.py run"
+
+[tasks.pair]
+description = "Код привязки преподавателя для локального бота"
+run = "uv run python src/cli.py pair"
+
+[tasks.migration]
+description = "Новая миграция по изменениям моделей: mise run migration \"описание\""
+usage = 'arg "<description>" help="Что меняется"'
+shell = "bash -c"
+run = """
+set -e
+export DATA_DIR=$(mktemp -d)
+trap 'rm -rf "$DATA_DIR"' EXIT
+uv run alembic upgrade head
+uv run alembic revision --autogenerate --rev-id "$(printf %04d $(($(ls migrations/versions/*.py | wc -l) + 1)))" -m "$usage_description"
+"""
+
+[tasks.test]
+description = "Тесты"
+run = "uv run pytest"
+
+[tasks.lint]
+description = "Линтер, форматирование и типы"
+run = ["uv run ruff check", "uv run ruff format --check", "uv run mypy src", "uv run ty check src"]
+
+[tasks.format]
+description = "Исправить форматирование"
+run = ["uv run ruff check --fix", "uv run ruff format"]
+
+[tasks.ci]
+description = "Всё, что проверяет CI"
+depends = ["lint", "test"]
